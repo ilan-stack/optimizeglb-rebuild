@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/replicate/:path*",
+      "destination": "https://api.replicate.com/:path*"
+    },
+    {
+      "source": "/api/tinify/:path*",
+      "destination": "https://api.tinify.com/:path*"
+    }
+  ]
+}

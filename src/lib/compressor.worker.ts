@@ -1,0 +1,279 @@
+/// <reference lib="webworker" />
+import { WebIO, type Document } from '@gltf-transform/core';
+import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
+import {
+  dedup,
+  weld,
+  prune,
+  instance,
+  flatten,
+  join,
+  simplify,
+  draco,
+  meshopt,
+} from '@gltf-transform/functions';
+import { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } from 'meshoptimizer';
+import type { PresetConfig } from './presets';
+
+type WorkerIn = {
+  id: string;
+  buffer: ArrayBuffer;
+  preset: PresetConfig;
+};
+
+type WorkerOut =
+  | { id: string; type: 'progress'; step: string }
+  | {
+      id: string;
+      type: 'done';
+      buffer: ArrayBuffer;
+      originalSize: number;
+      compressedSize: number;
+      stats: Record<string, number>;
+    }
+  | { id: string; type: 'error'; message: string };
+
+const post = (msg: WorkerOut, transfer: Transferable[] = []) => {
+  (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg, transfer);
+};
+
+// Catch any synchronous error during script load so the page can show a real message
+(self as unknown as DedicatedWorkerGlobalScope).addEventListener('error', (e) => {
+  post({ id: 'boot', type: 'error', message: `worker bootstrap: ${e.message}` });
+});
+
+// Load Draco encoder + decoder from the gstatic CDN (browser-compatible builds).
+// Returns null and caller proceeds without Draco if loading fails.
+async function loadDracoModules(): Promise<{ encoder: unknown; decoder: unknown } | null> {
+  try {
+    const DRACO_BASE = 'https://www.gstatic.com/draco/versioned/decoders/1.5.7/';
+    // Fetch the glue scripts as text and eval them inside the worker.
+    const [encoderJs, decoderJs] = await Promise.all([
+      fetch(DRACO_BASE + 'draco_encoder.js').then((r) => r.text()),
+      fetch(DRACO_BASE + 'draco_decoder.js').then((r) => r.text()),
+    ]);
+    // The glue scripts attach createEncoderModule / createDecoderModule to globalThis.
+    // We isolate via Function() so they don't pollute the worker scope too aggressively.
+    new Function(encoderJs).call(self);
+    new Function(decoderJs).call(self);
+    const g = self as unknown as {
+      DracoEncoderModule?: (cfg?: object) => Promise<unknown>;
+      DracoDecoderModule?: (cfg?: object) => Promise<unknown>;
+    };
+    if (!g.DracoEncoderModule || !g.DracoDecoderModule) return null;
+    const encoder = await g.DracoEncoderModule({});
+    const decoder = await g.DracoDecoderModule({});
+    return { encoder, decoder };
+  } catch (err) {
+    console.warn('Draco load failed', err);
+    return null;
+  }
+}
+
+async function recompressTexture(
+  data: Uint8Array,
+  sourceMime: string,
+  maxSize: number,
+  quality: number,
+  targetMime: 'image/webp' | 'image/jpeg' | 'keep',
+): Promise<{ data: Uint8Array; mime: string } | null> {
+  try {
+    const blob = new Blob([data as BlobPart], { type: sourceMime });
+    const bitmap = await createImageBitmap(blob);
+    const w = bitmap.width;
+    const h = bitmap.height;
+    const scale = Math.min(1, maxSize / Math.max(w, h));
+    const nw = Math.max(1, Math.round(w * scale));
+    const nh = Math.max(1, Math.round(h * scale));
+    const outMime =
+      targetMime === 'keep'
+        ? sourceMime === 'image/png'
+          ? 'image/png'
+          : 'image/jpeg'
+        : targetMime;
+    const canvas = new OffscreenCanvas(nw, nh);
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(bitmap, 0, 0, nw, nh);
+    const outBlob = await canvas.convertToBlob({ type: outMime, quality });
+    bitmap.close();
+    const buf = new Uint8Array(await outBlob.arrayBuffer());
+    return { data: buf, mime: outMime };
+  } catch (err) {
+    console.warn('texture recompress failed', err);
+    return null;
+  }
+}
+
+async function tinypngShrink(
+  data: Uint8Array,
+  mime: string,
+  key: string,
+): Promise<{ data: Uint8Array; mime: string } | null> {
+  // TinyPNG only handles PNG/JPEG/WebP. If we sent WebP, ask back as WebP.
+  if (!/^image\/(png|jpeg|webp)$/.test(mime)) return null;
+  try {
+    const auth = btoa(`api:${key}`);
+    // Through Vite proxy at /api/tinify — tinify.com does not allow browser CORS.
+    const post = await fetch('/api/tinify/shrink', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: data as BodyInit,
+    });
+    if (!post.ok) {
+      console.warn('TinyPNG shrink failed', post.status, await post.text());
+      return null;
+    }
+    const json = (await post.json()) as { output: { url: string } };
+    // tinify-served output URLs do allow direct fetch, so this stays browser-direct.
+    const dl = await fetch(json.output.url);
+    if (!dl.ok) return null;
+    const out = new Uint8Array(await dl.arrayBuffer());
+    return { data: out, mime };
+  } catch (err) {
+    console.warn('TinyPNG call threw', err);
+    return null;
+  }
+}
+
+async function processTextures(doc: Document, preset: PresetConfig) {
+  if (preset.textureFormat === 'keep' && preset.textureMaxSize >= 4096 && !preset.tinypng) return;
+  const targetMime =
+    preset.textureFormat === 'webp'
+      ? 'image/webp'
+      : preset.textureFormat === 'jpeg'
+        ? 'image/jpeg'
+        : 'keep';
+  const useTinypng = !!(preset.tinypng && preset.tinypngKey);
+  for (const tex of doc.getRoot().listTextures()) {
+    const image = tex.getImage();
+    const mime = tex.getMimeType();
+    if (!image) continue;
+    const result = await recompressTexture(
+      image,
+      mime,
+      preset.textureMaxSize,
+      preset.textureQuality,
+      targetMime,
+    );
+    let finalData = result?.data ?? image;
+    let finalMime = result?.mime ?? mime;
+    if (useTinypng) {
+      const squeezed = await tinypngShrink(finalData, finalMime, preset.tinypngKey!);
+      if (squeezed) {
+        finalData = squeezed.data;
+        finalMime = squeezed.mime;
+      }
+    }
+    if (finalData !== image || finalMime !== mime) {
+      tex.setImage(finalData);
+      tex.setMimeType(finalMime);
+    }
+  }
+}
+
+(self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
+  e: MessageEvent<WorkerIn>,
+) => {
+  const { id, buffer, preset } = e.data;
+  const originalSize = buffer.byteLength;
+  try {
+    post({ id, type: 'progress', step: 'Initializing encoders...' });
+    await MeshoptEncoder.ready;
+    await MeshoptDecoder.ready;
+
+    let dracoMods: { encoder: unknown; decoder: unknown } | null = null;
+    if (preset.draco) {
+      post({ id, type: 'progress', step: 'Loading Draco from CDN...' });
+      dracoMods = await loadDracoModules();
+    }
+
+    const io = new WebIO()
+      .registerExtensions(ALL_EXTENSIONS)
+      .registerDependencies({
+        'meshopt.decoder': MeshoptDecoder,
+        'meshopt.encoder': MeshoptEncoder,
+        ...(dracoMods
+          ? {
+              'draco3d.decoder': dracoMods.decoder,
+              'draco3d.encoder': dracoMods.encoder,
+            }
+          : {}),
+      });
+
+    post({ id, type: 'progress', step: 'Parsing GLB...' });
+    const doc = await io.readBinary(new Uint8Array(buffer));
+
+    const transforms = [];
+    if (preset.prune) transforms.push(prune());
+    if (preset.dedup) transforms.push(dedup());
+    if (preset.instance) transforms.push(instance({ min: 2 }));
+    if (preset.flatten) transforms.push(flatten());
+    if (preset.weld) transforms.push(weld());
+    if (preset.join) transforms.push(join());
+    if (preset.simplify) {
+      transforms.push(
+        simplify({
+          simplifier: MeshoptSimplifier,
+          ratio: preset.simplifyRatio,
+          error: 0.001,
+        }),
+      );
+    }
+
+    post({ id, type: 'progress', step: 'Running geometry pipeline...' });
+    await doc.transform(...transforms);
+
+    post({ id, type: 'progress', step: 'Recompressing textures...' });
+    await processTextures(doc, preset);
+
+    // Draco and Meshopt are mutually exclusive on the same primitive. Prefer
+    // Draco when both are accidentally set (universal loader support).
+    if (preset.draco && dracoMods) {
+      post({ id, type: 'progress', step: 'Applying Draco compression...' });
+      await doc.transform(
+        draco({ method: 'edgebreaker', encodeSpeed: 5, decodeSpeed: 5 }),
+      );
+    } else if (preset.meshopt) {
+      post({ id, type: 'progress', step: 'Applying Meshopt compression...' });
+      await doc.transform(
+        meshopt({ encoder: MeshoptEncoder, level: 'medium' }),
+      );
+    }
+
+    post({ id, type: 'progress', step: 'Writing GLB...' });
+    const out = await io.writeBinary(doc);
+    const outBuf = new ArrayBuffer(out.byteLength);
+    new Uint8Array(outBuf).set(out);
+
+    const stats = {
+      meshes: doc.getRoot().listMeshes().length,
+      materials: doc.getRoot().listMaterials().length,
+      textures: doc.getRoot().listTextures().length,
+      nodes: doc.getRoot().listNodes().length,
+    };
+
+    post(
+      {
+        id,
+        type: 'done',
+        buffer: outBuf,
+        originalSize,
+        compressedSize: outBuf.byteLength,
+        stats,
+      },
+      [outBuf],
+    );
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? `${err.message}\n${err.stack ?? ''}`
+        : String(err);
+    console.error('[worker] pipeline error:', message);
+    post({ id, type: 'error', message });
+  }
+};
+
+export {};

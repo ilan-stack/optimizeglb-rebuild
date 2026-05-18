@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>OptimizeGLB Viewer</title>
+    <script
+      type="module"
+      src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"
+    ></script>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #0b0c10;
+        color: #e7e9ee;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        height: 100%;
+        overflow: hidden;
+      }
+      #root {
+        height: 100%;
+        width: 100%;
+        display: flex;
+      }
+      .status {
+        margin: auto;
+        text-align: center;
+        max-width: 320px;
+        padding: 24px;
+      }
+      .status .dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #7c5cff;
+        margin-right: 8px;
+        animation: pulse 1.2s ease-in-out infinite;
+      }
+      @keyframes pulse {
+        0%, 100% { opacity: 0.35; }
+        50% { opacity: 1; }
+      }
+      .status p {
+        margin: 8px 0;
+        color: #8a90a2;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="status" id="status">
+        <div><span class="dot"></span><span>Waiting for desktop...</span></div>
+        <p>Keep the OptimizeGLB tab open on your computer. The model streams over from your desktop via a public relay.</p>
+      </div>
+    </div>
+    <script type="module" src="/src/view.tsx"></script>
+  </body>
+</html>
