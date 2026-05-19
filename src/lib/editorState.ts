@@ -19,7 +19,10 @@ export interface EditorState {
   autoRotateDelay: number; // ms
   // Background
   backgroundColor: string; // hex
+  transparentBg: boolean; // show whatever's behind the viewer (checkerboard in editor)
   skyboxImage: string; // url or ''
+  // Model
+  modelOpacity: number; // 0..1, applied to every material's base color alpha
   // Variant
   variantName: string | null;
   // Animation
@@ -70,7 +73,9 @@ export const DEFAULT_EDITOR_STATE: EditorState = {
   rotationPerSecond: '30deg',
   autoRotateDelay: 3000,
   backgroundColor: '#0f1117',
+  transparentBg: false,
   skyboxImage: '',
+  modelOpacity: 1,
   variantName: null,
   animationName: null,
   animationAutoplay: false,
@@ -86,6 +91,7 @@ export const DEFAULT_EDITOR_STATE: EditorState = {
  * attribute — a hosted URL, a relative path, or a data: URL.
  */
 function buildMvAttrs(src: string, s: EditorState, posterSrc?: string): string[] {
+  const bg = s.transparentBg ? 'transparent' : s.backgroundColor;
   const attrs: string[] = [
     `src="${src}"`,
     `alt="3D model"`,
@@ -96,7 +102,7 @@ function buildMvAttrs(src: string, s: EditorState, posterSrc?: string): string[]
     `tone-mapping="${s.toneMapping}"`,
     `shadow-intensity="${s.shadowIntensity}"`,
     `shadow-softness="${s.shadowSoftness}"`,
-    `style="width: 100%; height: 100vh; background-color: ${s.backgroundColor};"`,
+    `style="width: 100%; height: 100vh; background-color: ${bg};"`,
   ];
   if (posterSrc) {
     attrs.push(`poster="${posterSrc}"`);
@@ -129,6 +135,32 @@ export function exportSnippet(src: string, s: EditorState): string {
   return `<script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>\n<model-viewer\n  ${attrs.join('\n  ')}>\n</model-viewer>`;
 }
 
+// Returns a `<script>` block that applies state changes that can't be set
+// via attributes (model opacity needs per-material API). Empty string if no
+// post-load tweaks are needed.
+function buildPostLoadScript(s: EditorState): string {
+  if (s.modelOpacity >= 1) return '';
+  const opacity = s.modelOpacity;
+  return `<script>
+  (function(){
+    const mv = document.getElementById('mv') || document.querySelector('model-viewer');
+    if (!mv) return;
+    const apply = () => {
+      if (!mv.model || !mv.model.materials) return;
+      for (const m of mv.model.materials) {
+        try {
+          m.setAlphaMode('BLEND');
+          const c = m.pbrMetallicRoughness.baseColorFactor;
+          m.pbrMetallicRoughness.setBaseColorFactor([c[0], c[1], c[2], ${opacity}]);
+        } catch (e) { /* material API differs across versions */ }
+      }
+    };
+    mv.addEventListener('load', apply);
+    if (mv.loaded) apply();
+  })();
+</script>`;
+}
+
 export function exportStandaloneHtml(
   src: string,
   s: EditorState,
@@ -139,6 +171,8 @@ export function exportStandaloneHtml(
   // Detect and switch to a runtime decode path that puts the base64 in a
   // separate <script type="text/plain"> block — much more robust.
   const isLargeDataUrl = src.startsWith('data:') && src.length > 100_000;
+
+  const postLoadScript = buildPostLoadScript(s);
 
   if (isLargeDataUrl) {
     const commaIdx = src.indexOf(',');
@@ -185,6 +219,7 @@ export function exportStandaloneHtml(
     }
   })();
 </script>
+${postLoadScript}
 </body>
 </html>`;
   }
@@ -198,14 +233,15 @@ export function exportStandaloneHtml(
   <title>${escapeHtml(title)}</title>
   <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>
   <style>
-    body { margin: 0; padding: 0; background: ${s.backgroundColor}; }
+    body { margin: 0; padding: 0; background: ${s.transparentBg ? '#000' : s.backgroundColor}; }
     model-viewer { display: block; width: 100vw; height: 100vh; }
   </style>
 </head>
 <body>
-<model-viewer
+<model-viewer id="mv"
   ${attrs.join('\n  ')}>
 </model-viewer>
+${postLoadScript}
 </body>
 </html>`;
 }

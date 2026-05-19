@@ -51,9 +51,11 @@ function renderViewer(root: HTMLElement, src: string, payload: IncomingPayload) 
   const s = payload.state;
   const env =
     s.environmentImage && s.environmentImage !== 'neutral' ? s.environmentImage : '';
+  const bg = s.transparentBg ? 'transparent' : s.backgroundColor;
+  document.body.style.background = s.transparentBg ? '#000' : s.backgroundColor;
 
-  root.innerHTML = `<model-viewer
-    style="width:100%;height:100%;background:${s.backgroundColor};"
+  root.innerHTML = `<model-viewer id="mv"
+    style="width:100%;height:100%;background:${bg};"
     src="${src}"
     alt="${escapeAttr(payload.fileName)}"
     camera-controls
@@ -72,6 +74,26 @@ function renderViewer(root: HTMLElement, src: string, payload: IncomingPayload) 
     ${s.animationAutoplay ? 'autoplay' : ''}
     ${s.ar ? `ar ar-modes="webxr scene-viewer quick-look" ar-placement="${s.arPlacement}" ar-scale="${s.arScale}"` : ''}
   ></model-viewer>`;
+
+  if (s.modelOpacity < 1) {
+    const mv = document.getElementById('mv') as HTMLElement & {
+      model?: { materials?: Array<{ setAlphaMode?: (m: string) => void; pbrMetallicRoughness: { baseColorFactor: [number, number, number, number]; setBaseColorFactor: (c: [number, number, number, number]) => void } }> };
+    };
+    const apply = () => {
+      const materials = mv?.model?.materials;
+      if (!materials) return;
+      for (const m of materials) {
+        try {
+          m.setAlphaMode?.('BLEND');
+          const c = m.pbrMetallicRoughness.baseColorFactor;
+          m.pbrMetallicRoughness.setBaseColorFactor([c[0], c[1], c[2], s.modelOpacity]);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    mv?.addEventListener('load', apply);
+  }
 }
 
 function escapeAttr(s: string): string {

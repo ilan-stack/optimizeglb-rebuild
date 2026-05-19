@@ -12,6 +12,13 @@ import { startMobileShare, type MobileShareSession } from '../lib/pipingShare';
 
 type Section = 'lighting' | 'camera' | 'variants' | 'animations' | 'ar' | 'bundle';
 
+interface ModelViewerMaterial {
+  setAlphaMode?: (mode: 'OPAQUE' | 'MASK' | 'BLEND') => void;
+  pbrMetallicRoughness: {
+    baseColorFactor: [number, number, number, number];
+    setBaseColorFactor: (c: [number, number, number, number]) => void;
+  };
+}
 interface ModelViewerEl extends HTMLElement {
   availableVariants?: string[];
   availableAnimations?: string[];
@@ -22,6 +29,7 @@ interface ModelViewerEl extends HTMLElement {
   paused?: boolean;
   loaded?: boolean;
   modelIsVisible?: boolean;
+  model?: { materials?: ModelViewerMaterial[] };
   play?: () => void;
   pause?: () => void;
   toBlob?: (opts?: { idealAspect?: boolean; mimeType?: string; qualityArgument?: number }) => Promise<Blob>;
@@ -78,6 +86,32 @@ export function EditorPanel({ src, fileName }: { src: string; fileName: string }
     mv.addEventListener('load', onLoad);
     return () => mv.removeEventListener('load', onLoad);
   }, [src]);
+
+  // Apply model opacity to all materials. Re-runs when opacity or src changes.
+  useEffect(() => {
+    const mv = mvRef.current;
+    if (!mv) return;
+    const apply = () => {
+      const materials = mv.model?.materials;
+      if (!materials) return;
+      for (const m of materials) {
+        try {
+          // Even at opacity=1 we keep alpha-mode at OPAQUE — only force BLEND
+          // when actually transparent, otherwise quality suffers.
+          if (state.modelOpacity < 1) {
+            m.setAlphaMode?.('BLEND');
+          }
+          const c = m.pbrMetallicRoughness.baseColorFactor;
+          m.pbrMetallicRoughness.setBaseColorFactor([c[0], c[1], c[2], state.modelOpacity]);
+        } catch {
+          /* material API differs across versions */
+        }
+      }
+    };
+    if (mv.loaded) apply();
+    mv.addEventListener('load', apply);
+    return () => mv.removeEventListener('load', apply);
+  }, [state.modelOpacity, src]);
 
   // Apply animation play state to the underlying element imperatively
   useEffect(() => {
@@ -264,7 +298,18 @@ export function EditorPanel({ src, fileName }: { src: string; fileName: string }
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_360px]">
       <div
         className="relative h-[420px] overflow-hidden rounded-lg border border-[var(--color-border)]"
-        style={{ backgroundColor: state.backgroundColor }}
+        style={
+          state.transparentBg
+            ? {
+                // Checkerboard so the user can see where the transparency is.
+                backgroundColor: '#1c1f29',
+                backgroundImage:
+                  'linear-gradient(45deg, #2a2e3c 25%, transparent 25%), linear-gradient(-45deg, #2a2e3c 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #2a2e3c 75%), linear-gradient(-45deg, transparent 75%, #2a2e3c 75%)',
+                backgroundSize: '20px 20px',
+                backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0',
+              }
+            : { backgroundColor: state.backgroundColor }
+        }
       >
         <model-viewer
           ref={mvRef as unknown as React.Ref<HTMLElement>}
@@ -299,7 +344,11 @@ export function EditorPanel({ src, fileName }: { src: string; fileName: string }
                 'ar-scale': state.arScale,
               }
             : {})}
-          style={{ width: '100%', height: '100%' }}
+          style={{
+            width: '100%',
+            height: '100%',
+            backgroundColor: state.transparentBg ? 'transparent' : undefined,
+          }}
         ></model-viewer>
       </div>
 
@@ -440,11 +489,33 @@ export function EditorPanel({ src, fileName }: { src: string; fileName: string }
               />
             </Field>
             <Field label="Background">
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  value={state.backgroundColor}
+                  onChange={(e) => set('backgroundColor', e.target.value)}
+                  disabled={state.transparentBg}
+                  className="h-8 flex-1 rounded border border-[var(--color-border-strong)] bg-transparent disabled:opacity-40"
+                />
+                <label className="flex items-center gap-1 whitespace-nowrap text-[var(--color-fg)]">
+                  <input
+                    type="checkbox"
+                    checked={state.transparentBg}
+                    onChange={(e) => set('transparentBg', e.target.checked)}
+                  />
+                  Transparent
+                </label>
+              </div>
+            </Field>
+            <Field label={`Model opacity: ${Math.round(state.modelOpacity * 100)}%`}>
               <input
-                type="color"
-                value={state.backgroundColor}
-                onChange={(e) => set('backgroundColor', e.target.value)}
-                className="h-8 w-full rounded border border-[var(--color-border-strong)] bg-transparent"
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={state.modelOpacity}
+                onChange={(e) => set('modelOpacity', Number(e.target.value))}
+                className="w-full"
               />
             </Field>
           </div>
