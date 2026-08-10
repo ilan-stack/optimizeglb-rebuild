@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { EditorPanel } from './EditorPanel';
 import { fmtCount, type ModelReport } from '../lib/modelReport';
+import { checkRetopoHealth } from '../lib/retopoClient';
 
 export interface FileJob {
   id: string;
@@ -14,6 +15,7 @@ export interface FileJob {
   error?: string;
   report?: { before: ModelReport; after: ModelReport };
   presetName?: string;
+  retopo?: { status: 'running' | 'done' | 'error'; note: string };
 }
 
 function fmtBytes(n: number) {
@@ -29,6 +31,7 @@ export function FileRow({
   onDownloadOriginal,
   onRemove,
   onCompress,
+  onRetopo,
 }: {
   job: FileJob;
   presetLabel: string;
@@ -36,9 +39,21 @@ export function FileRow({
   onDownloadOriginal: (job: FileJob) => void;
   onRemove: (id: string) => void;
   onCompress: (id: string) => void;
+  onRetopo: (id: string, targetQuads: number) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [retopoOpen, setRetopoOpen] = useState(false);
+  const [targetQuads, setTargetQuads] = useState(5000);
+  const [serverUp, setServerUp] = useState<boolean | null>(null);
+
+  const toggleRetopo = () => {
+    const next = !retopoOpen;
+    setRetopoOpen(next);
+    if (next && serverUp === null) {
+      void checkRetopoHealth().then(setServerUp);
+    }
+  };
   const savings =
     job.compressedSize != null
       ? 1 - job.compressedSize / job.originalSize
@@ -121,6 +136,13 @@ export function FileRow({
           {job.status === 'ready' && (
             <>
               <button
+                onClick={toggleRetopo}
+                title="Quad retopology on the studio server (geometry only)"
+                className="rounded-md border border-[var(--color-border-strong)] bg-transparent px-3 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-2)]"
+              >
+                Retopo
+              </button>
+              <button
                 onClick={() => setExpanded((v) => !v)}
                 className="rounded-md border border-[var(--color-border-strong)] bg-transparent px-3 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-2)]"
               >
@@ -136,6 +158,13 @@ export function FileRow({
           )}
           {job.status === 'done' && (
             <>
+              <button
+                onClick={toggleRetopo}
+                title="Quad retopology on the studio server (geometry only)"
+                className="rounded-md border border-[var(--color-border-strong)] bg-transparent px-3 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-2)]"
+              >
+                Retopo
+              </button>
               <button
                 onClick={() => onCompress(job.id)}
                 title={`Re-run with ${presetLabel}`}
@@ -182,6 +211,56 @@ export function FileRow({
           </button>
         </div>
       </div>
+
+      {retopoOpen && (
+        <div className="border-t border-[var(--color-border)] px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-[var(--color-fg)]">Retopo (quads)</span>
+            <label className="flex items-center gap-1.5 text-[var(--color-muted)]">
+              Target quads
+              <input
+                type="number"
+                min={200}
+                max={60000}
+                step={500}
+                value={targetQuads}
+                onChange={(e) => setTargetQuads(Number(e.target.value))}
+                className="w-24 rounded border border-[var(--color-border-strong)] bg-[var(--color-surface-2)] px-2 py-1"
+              />
+            </label>
+            <button
+              onClick={() => onRetopo(job.id, targetQuads)}
+              disabled={job.retopo?.status === 'running' || serverUp === false}
+              className="rounded-md bg-[var(--color-accent)] px-3 py-1.5 font-medium text-white hover:bg-[var(--color-accent-strong)] disabled:opacity-50"
+            >
+              {job.retopo?.status === 'running' ? 'Remeshing...' : 'Run retopo'}
+            </button>
+            {job.retopo && (
+              <span
+                className={
+                  job.retopo.status === 'error'
+                    ? 'text-red-400'
+                    : job.retopo.status === 'done'
+                      ? 'text-[var(--color-success)]'
+                      : 'text-[var(--color-accent-strong)]'
+                }
+              >
+                {job.retopo.note}
+              </span>
+            )}
+            {serverUp === false && (
+              <span className="text-[var(--color-warning)]">
+                Studio remesh server is offline right now.
+              </span>
+            )}
+          </div>
+          <div className="mt-1.5 text-[11px] text-[var(--color-muted)]">
+            AutoRemesher on the studio server. Geometry only — materials, UVs and
+            animations are not carried over. Best on single-body organic meshes; the
+            result lands in the queue as a new file.
+          </div>
+        </div>
+      )}
 
       {expanded && (
         <div className="border-t border-[var(--color-border)] p-4">

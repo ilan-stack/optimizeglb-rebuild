@@ -9,6 +9,7 @@ import { HistoryModal } from './components/HistoryModal';
 import { GeneratePanel } from './components/GeneratePanel';
 import { PRESETS, type PresetConfig } from './lib/presets';
 import { compressGlb } from './lib/compressorClient';
+import { retopoGlb } from './lib/retopoClient';
 import { getToken } from './lib/tokenStore';
 import { addHistoryEntry } from './lib/history';
 
@@ -150,6 +151,39 @@ export default function App() {
       runJob(id, activeConfig);
     },
     [runJob, activeConfig],
+  );
+
+  const setRetopoState = useCallback(
+    (id: string, retopo: FileJob['retopo']) => {
+      setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, retopo } : j)));
+    },
+    [],
+  );
+
+  const handleRetopo = useCallback(
+    async (id: string, targetQuads: number) => {
+      const buffer = buffersRef.current[id];
+      if (!buffer) return;
+      setRetopoState(id, { status: 'running', note: 'Starting...' });
+      try {
+        const result = await retopoGlb(buffer, targetQuads, (s) =>
+          setRetopoState(id, { status: 'running', note: s }),
+        );
+        const base = (namesRef.current[id] ?? 'model.glb').replace(/\.(glb|gltf)$/i, '');
+        queueBuffer(`${base}.retopo.glb`, result.buffer);
+        const faces = result.quads + result.nonQuads;
+        setRetopoState(id, {
+          status: 'done',
+          note: `Done: ${result.inputTriangles.toLocaleString()} tris → ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) in ${result.serverSeconds.toFixed(1)}s — added to queue`,
+        });
+      } catch (err) {
+        setRetopoState(id, {
+          status: 'error',
+          note: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [queueBuffer, setRetopoState],
   );
 
   const handleCompressAll = useCallback(() => {
@@ -352,6 +386,7 @@ export default function App() {
                   onDownloadOriginal={handleDownloadOriginal}
                   onRemove={handleRemove}
                   onCompress={handleCompress}
+                  onRetopo={handleRetopo}
                 />
               ))}
             </div>

@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { WebIO, type Document, type Texture } from '@gltf-transform/core';
+import { WebIO, Document, type Texture } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import {
   dedup,
@@ -22,11 +22,10 @@ import { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } from 'meshoptimizer
 import type { PresetConfig } from './presets';
 import type { ModelReport } from './modelReport';
 
-type WorkerIn = {
-  id: string;
-  buffer: ArrayBuffer;
-  preset: PresetConfig;
-};
+type WorkerIn =
+  | { op?: 'compress'; id: string; buffer: ArrayBuffer; preset: PresetConfig }
+  | { op: 'glbToObj'; id: string; buffer: ArrayBuffer }
+  | { op: 'objToGlb'; id: string; obj: string };
 
 type WorkerOut =
   | { id: string; type: 'progress'; step: string }
@@ -38,6 +37,8 @@ type WorkerOut =
       compressedSize: number;
       report: { before: ModelReport; after: ModelReport };
     }
+  | { id: string; type: 'obj'; obj: string; triangles: number; vertices: number }
+  | { id: string; type: 'glb'; buffer: ArrayBuffer }
   | { id: string; type: 'error'; message: string };
 
 const post = (msg: WorkerOut, transfer: Transferable[] = []) => {
@@ -233,9 +234,181 @@ function buildReport(doc: Document): ModelReport {
   };
 }
 
+/** IO with decoders registered; Draco loaded on demand from the CDN. */
+async function buildIo(withDraco: boolean) {
+  await MeshoptEncoder.ready;
+  await MeshoptDecoder.ready;
+  const dracoMods = withDraco ? await loadDracoModules() : null;
+  const io = new WebIO()
+    .registerExtensions(ALL_EXTENSIONS)
+    .registerDependencies({
+      'meshopt.decoder': MeshoptDecoder,
+      'meshopt.encoder': MeshoptEncoder,
+      ...(dracoMods
+        ? {
+            'draco3d.decoder': dracoMods.decoder,
+            'draco3d.encoder': dracoMods.encoder,
+          }
+        : {}),
+    });
+  return { io, dracoMods };
+}
+
+function mulMat4Vec3(m: number[], v: [number, number, number]): [number, number, number] {
+  return [
+    m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12],
+    m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13],
+    m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14],
+  ];
+}
+
+/** Flatten every triangle primitive (world-space) into a single OBJ string. */
+async function glbToObj(buffer: ArrayBuffer): Promise<{ obj: string; triangles: number; vertices: number }> {
+  const { io } = await buildIo(true);
+  const doc = await io.readBinary(new Uint8Array(buffer));
+  const lines: string[] = [];
+  let vOffset = 0;
+  let triangles = 0;
+  for (const node of doc.getRoot().listNodes()) {
+    const mesh = node.getMesh();
+    if (!mesh) continue;
+    const world = node.getWorldMatrix() as unknown as number[];
+    for (const prim of mesh.listPrimitives()) {
+      if (prim.getMode() !== 4) continue;
+      const pos = prim.getAttribute('POSITION');
+      if (!pos) continue;
+      const pArr = pos.getArray()!;
+      const n = pos.getCount();
+      for (let i = 0; i < n; i++) {
+        const v = mulMat4Vec3(world, [pArr[i * 3], pArr[i * 3 + 1], pArr[i * 3 + 2]]);
+        lines.push(`v ${v[0]} ${v[1]} ${v[2]}`);
+      }
+      const idx = prim.getIndices();
+      const iArr: ArrayLike<number> = idx
+        ? idx.getArray()!
+        : Array.from({ length: n }, (_, i) => i);
+      for (let i = 0; i + 2 < iArr.length; i += 3) {
+        lines.push(
+          `f ${iArr[i] + 1 + vOffset} ${iArr[i + 1] + 1 + vOffset} ${iArr[i + 2] + 1 + vOffset}`,
+        );
+        triangles++;
+      }
+      vOffset += n;
+    }
+  }
+  if (triangles === 0) throw new Error('No triangle geometry found in this GLB.');
+  return { obj: lines.join('\n') + '\n', triangles, vertices: vOffset };
+}
+
+/** Parse AutoRemesher's OBJ output (quads + tris) into a fresh one-mesh GLB. */
+async function objToGlb(objText: string): Promise<ArrayBuffer> {
+  const verts: number[] = [];
+  const tris: number[] = [];
+  for (const rawLine of objText.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('v ')) {
+      const p = line.slice(2).trim().split(/\s+/).map(Number);
+      verts.push(p[0], p[1], p[2]);
+    } else if (line.startsWith('f ')) {
+      // OBJ is 1-based; entries may be v, v/vt, v//vn. Fan-triangulate.
+      const ids = line
+        .slice(2)
+        .trim()
+        .split(/\s+/)
+        .map((tok) => parseInt(tok.split('/')[0], 10) - 1);
+      for (let i = 1; i + 1 < ids.length; i++) {
+        tris.push(ids[0], ids[i], ids[i + 1]);
+      }
+    }
+  }
+  if (verts.length === 0 || tris.length === 0) {
+    throw new Error('Remesh service returned an empty mesh.');
+  }
+
+  // Smooth vertex normals: accumulate face normals, then normalize.
+  const normals = new Float32Array(verts.length);
+  for (let i = 0; i < tris.length; i += 3) {
+    const [a, b, c] = [tris[i] * 3, tris[i + 1] * 3, tris[i + 2] * 3];
+    const ux = verts[b] - verts[a], uy = verts[b + 1] - verts[a + 1], uz = verts[b + 2] - verts[a + 2];
+    const vx = verts[c] - verts[a], vy = verts[c + 1] - verts[a + 1], vz = verts[c + 2] - verts[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    for (const vi of [tris[i], tris[i + 1], tris[i + 2]]) {
+      normals[vi * 3] += nx;
+      normals[vi * 3 + 1] += ny;
+      normals[vi * 3 + 2] += nz;
+    }
+  }
+  for (let i = 0; i < normals.length; i += 3) {
+    const len = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
+    normals[i] /= len;
+    normals[i + 1] /= len;
+    normals[i + 2] /= len;
+  }
+
+  const { io } = await buildIo(false);
+  const doc = new Document();
+  const gltfBuffer = doc.createBuffer();
+  const pos = doc
+    .createAccessor('POSITION')
+    .setType('VEC3')
+    .setArray(new Float32Array(verts))
+    .setBuffer(gltfBuffer);
+  const nrm = doc
+    .createAccessor('NORMAL')
+    .setType('VEC3')
+    .setArray(normals)
+    .setBuffer(gltfBuffer);
+  const idx = doc
+    .createAccessor('indices')
+    .setType('SCALAR')
+    .setArray(verts.length / 3 > 65535 ? new Uint32Array(tris) : new Uint16Array(tris))
+    .setBuffer(gltfBuffer);
+  const material = doc
+    .createMaterial('retopo')
+    .setBaseColorFactor([0.78, 0.8, 0.85, 1])
+    .setMetallicFactor(0)
+    .setRoughnessFactor(0.85);
+  const prim = doc
+    .createPrimitive()
+    .setMode(4)
+    .setAttribute('POSITION', pos)
+    .setAttribute('NORMAL', nrm)
+    .setIndices(idx)
+    .setMaterial(material);
+  const mesh = doc.createMesh('retopo').addPrimitive(prim);
+  const node = doc.createNode('retopo').setMesh(mesh);
+  doc.createScene().addChild(node);
+
+  const out = await io.writeBinary(doc);
+  const outBuf = new ArrayBuffer(out.byteLength);
+  new Uint8Array(outBuf).set(out);
+  return outBuf;
+}
+
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
   e: MessageEvent<WorkerIn>,
 ) => {
+  if (e.data.op === 'glbToObj') {
+    const { id, buffer } = e.data;
+    try {
+      const res = await glbToObj(buffer);
+      post({ id, type: 'obj', ...res });
+    } catch (err) {
+      post({ id, type: 'error', message: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+  if (e.data.op === 'objToGlb') {
+    const { id, obj } = e.data;
+    try {
+      const outBuf = await objToGlb(obj);
+      post({ id, type: 'glb', buffer: outBuf }, [outBuf]);
+    } catch (err) {
+      post({ id, type: 'error', message: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
   const { id, buffer, preset } = e.data;
   const originalSize = buffer.byteLength;
   try {
