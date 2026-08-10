@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { WebIO, type Document } from '@gltf-transform/core';
+import { WebIO, type Document, type Texture } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import {
   dedup,
@@ -11,9 +11,16 @@ import {
   simplify,
   draco,
   meshopt,
+  quantize,
+  resample,
+  sparse,
+  palette,
+  inspect,
+  listTextureSlots,
 } from '@gltf-transform/functions';
 import { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } from 'meshoptimizer';
 import type { PresetConfig } from './presets';
+import type { ModelReport } from './modelReport';
 
 type WorkerIn = {
   id: string;
@@ -29,7 +36,7 @@ type WorkerOut =
       buffer: ArrayBuffer;
       originalSize: number;
       compressedSize: number;
-      stats: Record<string, number>;
+      report: { before: ModelReport; after: ModelReport };
     }
   | { id: string; type: 'error'; message: string };
 
@@ -138,6 +145,15 @@ async function tinypngShrink(
   }
 }
 
+// Normal / occlusion / metal-rough maps encode surface detail, not color.
+// Crushing them causes banding and specular shimmer, so when the preset asks
+// for protection they get a quality floor and never go through JPEG.
+const DETAIL_SLOT = /normal|occlusion|metallicRoughness|clearcoatNormal/i;
+
+function isDetailTexture(tex: Texture): boolean {
+  return listTextureSlots(tex).some((slot) => DETAIL_SLOT.test(slot));
+}
+
 async function processTextures(doc: Document, preset: PresetConfig) {
   if (preset.textureFormat === 'keep' && preset.textureMaxSize >= 4096 && !preset.tinypng) return;
   const targetMime =
@@ -151,18 +167,28 @@ async function processTextures(doc: Document, preset: PresetConfig) {
     const image = tex.getImage();
     const mime = tex.getMimeType();
     if (!image) continue;
+    const detail = preset.protectDetailMaps && isDetailTexture(tex);
+    // Detail maps: quality floor 0.9, and JPEG (chroma subsampling) is
+    // replaced by WebP which stays faithful to normals.
+    const quality = detail ? Math.max(0.9, preset.textureQuality) : preset.textureQuality;
+    const mimeForTex = detail && targetMime === 'image/jpeg' ? 'image/webp' : targetMime;
     const result = await recompressTexture(
       image,
       mime,
       preset.textureMaxSize,
-      preset.textureQuality,
-      targetMime,
+      quality,
+      mimeForTex,
     );
     let finalData = result?.data ?? image;
     let finalMime = result?.mime ?? mime;
-    if (useTinypng) {
+    // Skip the recompress if it actually grew the texture (small/flat images).
+    if (finalData.byteLength >= image.byteLength && finalMime !== mime) {
+      finalData = image;
+      finalMime = mime;
+    }
+    if (useTinypng && !detail) {
       const squeezed = await tinypngShrink(finalData, finalMime, preset.tinypngKey!);
-      if (squeezed) {
+      if (squeezed && squeezed.data.byteLength < finalData.byteLength) {
         finalData = squeezed.data;
         finalMime = squeezed.mime;
       }
@@ -172,6 +198,39 @@ async function processTextures(doc: Document, preset: PresetConfig) {
       tex.setMimeType(finalMime);
     }
   }
+}
+
+/** Summarize a document via gltf-transform's inspector into flat numbers the UI can diff. */
+function buildReport(doc: Document): ModelReport {
+  const rep = inspect(doc);
+  let triangles = 0;
+  let vertices = 0;
+  for (const m of rep.meshes.properties) {
+    triangles += m.glPrimitives ?? 0;
+    vertices += m.vertices ?? 0;
+  }
+  let textureBytes = 0;
+  let textureGpuBytes = 0;
+  let maxTextureSize = 0;
+  for (const t of rep.textures.properties) {
+    textureBytes += t.size ?? 0;
+    textureGpuBytes += t.gpuSize ?? 0;
+    const res = /^(\d+)x(\d+)$/.exec(t.resolution ?? '');
+    if (res) maxTextureSize = Math.max(maxTextureSize, Number(res[1]), Number(res[2]));
+  }
+  return {
+    triangles,
+    vertices,
+    meshes: rep.meshes.properties.length,
+    materials: rep.materials.properties.length,
+    textures: rep.textures.properties.length,
+    textureBytes,
+    textureGpuBytes,
+    maxTextureSize,
+    animations: rep.animations.properties.length,
+    nodes: doc.getRoot().listNodes().length,
+    extensions: doc.getRoot().listExtensionsUsed().map((e) => e.extensionName),
+  };
 }
 
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
@@ -205,14 +264,17 @@ async function processTextures(doc: Document, preset: PresetConfig) {
 
     post({ id, type: 'progress', step: 'Parsing GLB...' });
     const doc = await io.readBinary(new Uint8Array(buffer));
+    const before = buildReport(doc);
 
+    // Order follows the gltf-transform playbook: structural cleanup, then
+    // geometry, then animation, then a final prune to catch new orphans.
     const transforms = [];
-    if (preset.prune) transforms.push(prune());
     if (preset.dedup) transforms.push(dedup());
     if (preset.instance) transforms.push(instance({ min: 2 }));
+    if (preset.palette) transforms.push(palette({ min: 2 }));
     if (preset.flatten) transforms.push(flatten());
-    if (preset.weld) transforms.push(weld());
     if (preset.join) transforms.push(join());
+    if (preset.weld) transforms.push(weld());
     if (preset.simplify) {
       transforms.push(
         simplify({
@@ -222,6 +284,9 @@ async function processTextures(doc: Document, preset: PresetConfig) {
         }),
       );
     }
+    if (preset.resample) transforms.push(resample());
+    if (preset.prune) transforms.push(prune());
+    transforms.push(sparse());
 
     post({ id, type: 'progress', step: 'Running geometry pipeline...' });
     await doc.transform(...transforms);
@@ -231,29 +296,31 @@ async function processTextures(doc: Document, preset: PresetConfig) {
 
     // Draco and Meshopt are mutually exclusive on the same primitive. Prefer
     // Draco when both are accidentally set (universal loader support).
+    // quantize() is skipped under Draco — Draco quantizes internally and
+    // double-quantizing adds artifacts for no size win.
     if (preset.draco && dracoMods) {
       post({ id, type: 'progress', step: 'Applying Draco compression...' });
       await doc.transform(
         draco({ method: 'edgebreaker', encodeSpeed: 5, decodeSpeed: 5 }),
       );
-    } else if (preset.meshopt) {
-      post({ id, type: 'progress', step: 'Applying Meshopt compression...' });
-      await doc.transform(
-        meshopt({ encoder: MeshoptEncoder, level: 'medium' }),
-      );
+    } else {
+      if (preset.quantize) {
+        post({ id, type: 'progress', step: 'Quantizing attributes...' });
+        await doc.transform(quantize());
+      }
+      if (preset.meshopt) {
+        post({ id, type: 'progress', step: 'Applying Meshopt compression...' });
+        await doc.transform(
+          meshopt({ encoder: MeshoptEncoder, level: 'medium' }),
+        );
+      }
     }
 
     post({ id, type: 'progress', step: 'Writing GLB...' });
     const out = await io.writeBinary(doc);
+    const after = buildReport(doc);
     const outBuf = new ArrayBuffer(out.byteLength);
     new Uint8Array(outBuf).set(out);
-
-    const stats = {
-      meshes: doc.getRoot().listMeshes().length,
-      materials: doc.getRoot().listMaterials().length,
-      textures: doc.getRoot().listTextures().length,
-      nodes: doc.getRoot().listNodes().length,
-    };
 
     post(
       {
@@ -262,7 +329,7 @@ async function processTextures(doc: Document, preset: PresetConfig) {
         buffer: outBuf,
         originalSize,
         compressedSize: outBuf.byteLength,
-        stats,
+        report: { before, after },
       },
       [outBuf],
     );

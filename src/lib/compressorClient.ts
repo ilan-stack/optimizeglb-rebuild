@@ -1,10 +1,11 @@
 import type { PresetConfig } from './presets';
+import type { ModelReport } from './modelReport';
 
 export interface CompressResult {
   buffer: ArrayBuffer;
   originalSize: number;
   compressedSize: number;
-  stats: Record<string, number>;
+  report: { before: ModelReport; after: ModelReport };
 }
 
 export function compressGlb(
@@ -29,7 +30,7 @@ export function compressGlb(
           buffer: msg.buffer,
           originalSize: msg.originalSize,
           compressedSize: msg.compressedSize,
-          stats: msg.stats,
+          report: msg.report,
         });
       } else if (msg.type === 'error') {
         worker.terminate();

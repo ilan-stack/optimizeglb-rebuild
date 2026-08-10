@@ -5,10 +5,12 @@ import { PresetPicker } from './components/PresetPicker';
 import { AdvancedOptions } from './components/AdvancedOptions';
 import { FileRow, type FileJob } from './components/FileRow';
 import { SettingsModal } from './components/SettingsModal';
+import { HistoryModal } from './components/HistoryModal';
 import { GeneratePanel } from './components/GeneratePanel';
 import { PRESETS, type PresetConfig } from './lib/presets';
 import { compressGlb } from './lib/compressorClient';
 import { getToken } from './lib/tokenStore';
+import { addHistoryEntry } from './lib/history';
 
 const SAMPLE_URL =
   'https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/DamagedHelmet/glTF-Binary/DamagedHelmet.glb';
@@ -22,6 +24,7 @@ type Tab = 'compress' | 'generate';
 export default function App() {
   const [tab, setTab] = useState<Tab>('compress');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [presetId, setPresetId] = useState<string>('web');
   const [customConfig, setCustomConfig] = useState<PresetConfig>(PRESETS.web);
   const [customActive, setCustomActive] = useState(false);
@@ -29,6 +32,7 @@ export default function App() {
 
   // Keep original buffers in a ref so Re-run can avoid re-uploading the file.
   const buffersRef = useRef<Record<string, ArrayBuffer>>({});
+  const namesRef = useRef<Record<string, string>>({});
 
   const activeConfig = useMemo(
     () => (customActive ? customConfig : PRESETS[presetId]),
@@ -67,11 +71,22 @@ export default function App() {
               status: 'done',
               compressedUrl: url,
               compressedSize: result.compressedSize,
-              stats: result.stats,
+              report: result.report,
               presetName: config.name,
             };
           }),
         );
+        // Best-effort local history; failures are logged, never surfaced.
+        void addHistoryEntry({
+          id: `${jobId}-${Date.now()}`,
+          name: namesRef.current[jobId] ?? 'model.glb',
+          date: Date.now(),
+          presetName: config.name,
+          originalSize: result.originalSize,
+          compressedSize: result.compressedSize,
+          report: result.report,
+          buffer: result.buffer,
+        });
       } catch (err) {
         setJobs((prev) =>
           prev.map((j) =>
@@ -92,6 +107,7 @@ export default function App() {
   const queueBuffer = useCallback((name: string, buffer: ArrayBuffer) => {
     const id = uid();
     buffersRef.current[id] = buffer;
+    namesRef.current[id] = name;
     const originalUrl = URL.createObjectURL(
       new Blob([buffer], { type: 'model/gltf-binary' }),
     );
@@ -166,12 +182,43 @@ export default function App() {
         if (job.compressedUrl) URL.revokeObjectURL(job.compressedUrl);
       }
       delete buffersRef.current[id];
+      delete namesRef.current[id];
       return prev.filter((j) => j.id !== id);
     });
   }, []);
 
-  const handleDownloadAll = useCallback(() => {
-    jobs.filter((j) => j.status === 'done').forEach(handleDownload);
+  // One ZIP instead of N downloads — browsers throttle/block rapid multi-download.
+  const [zipBusy, setZipBusy] = useState(false);
+  const handleDownloadAll = useCallback(async () => {
+    const done = jobs.filter((j) => j.status === 'done' && j.compressedUrl);
+    if (done.length === 0) return;
+    if (done.length === 1) {
+      handleDownload(done[0]);
+      return;
+    }
+    setZipBusy(true);
+    try {
+      const { default: JSZip } = await import('jszip');
+      const zip = new JSZip();
+      const used = new Set<string>();
+      for (const j of done) {
+        const buf = await (await fetch(j.compressedUrl!)).arrayBuffer();
+        let name = j.name.replace(/\.(glb|gltf)$/i, '.opt.glb');
+        let i = 2;
+        while (used.has(name)) name = name.replace(/\.opt\.glb$/, `-${i++}.opt.glb`);
+        used.add(name);
+        zip.file(name, buf);
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'optimized-models.zip';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } finally {
+      setZipBusy(false);
+    }
   }, [jobs, handleDownload]);
 
   const totalSaved = jobs.reduce(
@@ -190,10 +237,18 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[var(--color-bg)] text-[var(--color-fg)]">
       <Header
-        onShowHistory={() => alert('History coming soon')}
+        onShowHistory={() => setHistoryOpen(true)}
         onShowSettings={() => setSettingsOpen(true)}
       />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <HistoryModal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        onLoadIntoQueue={(name, buffer) => {
+          queueBuffer(name, buffer);
+          setTab('compress');
+        }}
+      />
 
       <main className="mx-auto max-w-6xl px-6 py-8">
         <div className="mb-6">
@@ -279,9 +334,10 @@ export default function App() {
                 {jobs.some((j) => j.status === 'done') && (
                   <button
                     onClick={handleDownloadAll}
-                    className="rounded-md border border-[var(--color-border-strong)] px-3 py-1.5 text-xs hover:bg-[var(--color-surface-2)]"
+                    disabled={zipBusy}
+                    className="rounded-md border border-[var(--color-border-strong)] px-3 py-1.5 text-xs hover:bg-[var(--color-surface-2)] disabled:opacity-50"
                   >
-                    Download all
+                    {zipBusy ? 'Zipping...' : 'Download all (.zip)'}
                   </button>
                 )}
               </div>

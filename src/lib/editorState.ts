@@ -130,9 +130,20 @@ function buildMvAttrs(src: string, s: EditorState, posterSrc?: string): string[]
   return attrs;
 }
 
+// Configures decoders that model-viewer does not wire up on its own.
+// Without this, Meshopt-compressed GLBs fail to load in exported pages.
+const MV_DECODER_SCRIPT = `<script type="module">
+  customElements.whenDefined('model-viewer').then(() => {
+    const MV = customElements.get('model-viewer');
+    if (MV && !MV.meshoptDecoderLocation) {
+      MV.meshoptDecoderLocation = 'https://cdn.jsdelivr.net/npm/meshoptimizer@0.22.0/meshopt_decoder.js';
+    }
+  });
+</script>`;
+
 export function exportSnippet(src: string, s: EditorState): string {
   const attrs = buildMvAttrs(src, s);
-  return `<script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>\n<model-viewer\n  ${attrs.join('\n  ')}>\n</model-viewer>`;
+  return `<script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>\n${MV_DECODER_SCRIPT}\n<model-viewer\n  ${attrs.join('\n  ')}>\n</model-viewer>`;
 }
 
 // Returns a `<script>` block that applies state changes that can't be set
@@ -188,6 +199,7 @@ export function exportStandaloneHtml(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(title)}</title>
   <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>
+  ${MV_DECODER_SCRIPT}
   <style>
     body { margin: 0; padding: 0; background: ${s.backgroundColor}; }
     model-viewer { display: block; width: 100vw; height: 100vh; }
@@ -232,6 +244,7 @@ ${postLoadScript}
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(title)}</title>
   <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>
+  ${MV_DECODER_SCRIPT}
   <style>
     body { margin: 0; padding: 0; background: ${s.transparentBg ? '#000' : s.backgroundColor}; }
     model-viewer { display: block; width: 100vw; height: 100vh; }

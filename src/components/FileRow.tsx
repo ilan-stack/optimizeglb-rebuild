@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { EditorPanel } from './EditorPanel';
+import { fmtCount, type ModelReport } from '../lib/modelReport';
 
 export interface FileJob {
   id: string;
@@ -11,7 +12,7 @@ export interface FileJob {
   status: 'ready' | 'processing' | 'done' | 'error';
   progress?: string;
   error?: string;
-  stats?: Record<string, number>;
+  report?: { before: ModelReport; after: ModelReport };
   presetName?: string;
 }
 
@@ -42,6 +43,7 @@ export function FileRow({
     job.compressedSize != null
       ? 1 - job.compressedSize / job.originalSize
       : 0;
+  const previewSrc = job.compressedUrl ?? job.originalUrl;
 
   return (
     <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]">
@@ -68,6 +70,15 @@ export function FileRow({
                   {savings > 0 ? '−' : '+'}
                   {Math.abs(savings * 100).toFixed(1)}%
                 </span>
+                {job.report && (
+                  <span>
+                    {fmtCount(job.report.before.triangles)} →{' '}
+                    <span className="text-[var(--color-fg)]">
+                      {fmtCount(job.report.after.triangles)}
+                    </span>{' '}
+                    tris
+                  </span>
+                )}
                 {job.presetName && (
                   <span className="text-[var(--color-muted)]">
                     · {job.presetName}
@@ -108,12 +119,20 @@ export function FileRow({
             </button>
           )}
           {job.status === 'ready' && (
-            <button
-              onClick={() => onCompress(job.id)}
-              className="rounded-md bg-[var(--color-accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--color-accent-strong)]"
-            >
-              Compress · {presetLabel}
-            </button>
+            <>
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                className="rounded-md border border-[var(--color-border-strong)] bg-transparent px-3 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-2)]"
+              >
+                {expanded ? 'Hide preview' : 'Preview'}
+              </button>
+              <button
+                onClick={() => onCompress(job.id)}
+                className="rounded-md bg-[var(--color-accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--color-accent-strong)]"
+              >
+                Compress · {presetLabel}
+              </button>
+            </>
           )}
           {job.status === 'done' && (
             <>
@@ -164,31 +183,123 @@ export function FileRow({
         </div>
       </div>
 
-      {expanded && job.compressedUrl && (
+      {expanded && (
         <div className="border-t border-[var(--color-border)] p-4">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <ViewerCard label="Before" size={job.originalSize} src={job.originalUrl} />
-            <ViewerCard
-              label="After"
-              size={job.compressedSize!}
-              src={job.compressedUrl}
-            />
-          </div>
-          {job.stats && (
-            <div className="mt-3 flex flex-wrap gap-3 text-xs text-[var(--color-muted)]">
-              {Object.entries(job.stats).map(([k, v]) => (
-                <span key={k}>
-                  {k}: <span className="text-[var(--color-fg)]">{v}</span>
-                </span>
-              ))}
+          {job.compressedUrl ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <ViewerCard label="Before" size={job.originalSize} src={job.originalUrl} />
+              <ViewerCard
+                label="After"
+                size={job.compressedSize!}
+                src={job.compressedUrl}
+              />
             </div>
+          ) : (
+            <ViewerCard label="Source" size={job.originalSize} src={job.originalUrl} />
           )}
+          {job.report && <ReportTable report={job.report} />}
         </div>
       )}
 
-      {editing && job.compressedUrl && (
+      {editing && (
         <div className="border-t border-[var(--color-border)] p-4">
-          <EditorPanel src={job.compressedUrl} fileName={job.name} />
+          <EditorPanel src={previewSrc} fileName={job.name} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReportTable({
+  report,
+}: {
+  report: { before: ModelReport; after: ModelReport };
+}) {
+  const { before, after } = report;
+  const rows: { label: string; b: string; a: string; better?: boolean }[] = [
+    {
+      label: 'Triangles',
+      b: fmtCount(before.triangles),
+      a: fmtCount(after.triangles),
+      better: after.triangles < before.triangles,
+    },
+    {
+      label: 'Vertices',
+      b: fmtCount(before.vertices),
+      a: fmtCount(after.vertices),
+      better: after.vertices < before.vertices,
+    },
+    {
+      label: 'Texture data',
+      b: fmtBytes(before.textureBytes),
+      a: fmtBytes(after.textureBytes),
+      better: after.textureBytes < before.textureBytes,
+    },
+    {
+      label: 'GPU memory (est.)',
+      b: fmtBytes(before.textureGpuBytes),
+      a: fmtBytes(after.textureGpuBytes),
+      better: after.textureGpuBytes < before.textureGpuBytes,
+    },
+    {
+      label: 'Max texture',
+      b: before.maxTextureSize ? `${before.maxTextureSize}px` : '—',
+      a: after.maxTextureSize ? `${after.maxTextureSize}px` : '—',
+    },
+    { label: 'Meshes', b: String(before.meshes), a: String(after.meshes) },
+    { label: 'Materials', b: String(before.materials), a: String(after.materials) },
+    { label: 'Textures', b: String(before.textures), a: String(after.textures) },
+    { label: 'Nodes', b: String(before.nodes), a: String(after.nodes) },
+    ...(before.animations || after.animations
+      ? [
+          {
+            label: 'Animations',
+            b: String(before.animations),
+            a: String(after.animations),
+          },
+        ]
+      : []),
+  ];
+  return (
+    <div className="mt-3">
+      <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs sm:grid-cols-3 lg:grid-cols-5">
+        {rows.map((r) => (
+          <div
+            key={r.label}
+            className="flex items-baseline justify-between gap-2 border-b border-[var(--color-border)]/60 py-1"
+          >
+            <span className="text-[var(--color-muted)]">{r.label}</span>
+            <span className="text-right">
+              <span className="text-[var(--color-muted)]">{r.b}</span>
+              {r.a !== r.b && (
+                <>
+                  {' → '}
+                  <span
+                    className={
+                      r.better
+                        ? 'font-medium text-[var(--color-success)]'
+                        : 'font-medium text-[var(--color-fg)]'
+                    }
+                  >
+                    {r.a}
+                  </span>
+                </>
+              )}
+            </span>
+          </div>
+        ))}
+      </div>
+      {after.extensions.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--color-muted)]">
+          <span>Extensions:</span>
+          {after.extensions.map((e) => (
+            <span
+              key={e}
+              className="rounded border border-[var(--color-border)] bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono"
+            >
+              {e}
+            </span>
+          ))}
         </div>
       )}
     </div>

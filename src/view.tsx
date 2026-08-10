@@ -2,6 +2,9 @@
 // a piping relay (ppng.io) using the id passed in ?id=... and renders a
 // configured <model-viewer>.
 import type { EditorState } from './lib/editorState';
+import { configureModelViewer } from './lib/modelViewerConfig';
+
+configureModelViewer();
 
 const PIPING_BASE = 'https://ppng.io';
 

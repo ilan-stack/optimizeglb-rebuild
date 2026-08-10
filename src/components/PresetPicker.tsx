@@ -12,7 +12,7 @@ export function PresetPicker({
   onPickCustom: () => void;
 }) {
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
       {PRESET_ORDER.map((id) => {
         const p = PRESETS[id];
         const active = !customActive && value === id;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { getToken, setToken } from '../lib/tokenStore';
 
 export function SettingsModal({
@@ -8,15 +8,10 @@ export function SettingsModal({
   open: boolean;
   onClose: () => void;
 }) {
-  const [replicate, setReplicate] = useState('');
-  const [tinypng, setTinypng] = useState('');
-
-  useEffect(() => {
-    if (open) {
-      setReplicate(getToken('replicate'));
-      setTinypng(getToken('tinypng'));
-    }
-  }, [open]);
+  // Tokens only change through this modal, so lazy init stays in sync
+  // with localStorage without an effect.
+  const [replicate, setReplicate] = useState(() => getToken('replicate'));
+  const [tinypng, setTinypng] = useState(() => getToken('tinypng'));
 
   if (!open) return null;
 

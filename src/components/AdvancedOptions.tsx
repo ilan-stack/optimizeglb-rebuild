@@ -146,6 +146,30 @@ export function AdvancedOptions({
           checked={config.flatten}
           onChange={(v) => set('flatten', v)}
         />
+        <Toggle
+          label="Quantize attributes"
+          hint="KHR_mesh_quantization: 16/8-bit positions, normals, UVs. Skipped automatically when Draco is on (Draco quantizes internally)."
+          checked={config.quantize}
+          onChange={(v) => set('quantize', v)}
+        />
+        <Toggle
+          label="Resample animations"
+          hint="Drops redundant keyframes without changing playback."
+          checked={config.resample}
+          onChange={(v) => set('resample', v)}
+        />
+        <Toggle
+          label="Palette materials"
+          hint="Merges compatible materials into shared palette textures. Fewer draw calls; can subtly change close-up shading."
+          checked={config.palette}
+          onChange={(v) => set('palette', v)}
+        />
+        <Toggle
+          label="Protect detail maps"
+          hint="Normal / occlusion / metal-rough maps keep ≥90% encode quality and never go through JPEG."
+          checked={config.protectDetailMaps}
+          onChange={(v) => set('protectDetailMaps', v)}
+        />
       </div>
 
       {config.simplify && (

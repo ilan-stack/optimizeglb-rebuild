@@ -18,6 +18,14 @@ export interface PresetConfig {
   instance: boolean;
   join: boolean;
   flatten: boolean;
+  /** Quantize vertex attributes (KHR_mesh_quantization). Skipped when Draco is on — Draco quantizes internally. */
+  quantize: boolean;
+  /** Losslessly resample + deduplicate animation keyframes. */
+  resample: boolean;
+  /** Merge compatible materials into palette textures. Can alter close-up looks. */
+  palette: boolean;
+  /** Keep normal / occlusion / metal-rough maps at high encode quality (they band and shimmer when crushed). */
+  protectDetailMaps: boolean;
   tinypng?: boolean;
   tinypngKey?: string;
 }
@@ -41,6 +49,33 @@ export const PRESETS: Record<string, PresetConfig> = {
     instance: true,
     join: true,
     flatten: true,
+    quantize: false,
+    resample: true,
+    palette: false,
+    protectDetailMaps: true,
+  },
+  meshopt: {
+    id: 'meshopt',
+    name: 'Meshopt',
+    tagline: 'Fast decode',
+    description: 'Quantize + Meshopt (EXT_meshopt_compression). Decodes ~10x faster than Draco; ideal for three.js.',
+    textureFormat: 'webp',
+    textureMaxSize: 1024,
+    textureQuality: 0.82,
+    draco: false,
+    meshopt: true,
+    simplify: false,
+    simplifyRatio: 0.75,
+    dedup: true,
+    weld: true,
+    prune: true,
+    instance: true,
+    join: true,
+    flatten: true,
+    quantize: true,
+    resample: true,
+    palette: false,
+    protectDetailMaps: true,
   },
   mobileAr: {
     id: 'mobileAr',
@@ -60,6 +95,10 @@ export const PRESETS: Record<string, PresetConfig> = {
     instance: true,
     join: true,
     flatten: true,
+    quantize: false,
+    resample: true,
+    palette: false,
+    protectDetailMaps: true,
   },
   aggressive: {
     id: 'aggressive',
@@ -79,6 +118,10 @@ export const PRESETS: Record<string, PresetConfig> = {
     instance: true,
     join: true,
     flatten: true,
+    quantize: false,
+    resample: true,
+    palette: true,
+    protectDetailMaps: false,
   },
   lossless: {
     id: 'lossless',
@@ -98,7 +141,11 @@ export const PRESETS: Record<string, PresetConfig> = {
     instance: true,
     join: false,
     flatten: true,
+    quantize: false,
+    resample: false,
+    palette: false,
+    protectDetailMaps: true,
   },
 };
 
-export const PRESET_ORDER = ['web', 'mobileAr', 'aggressive', 'lossless'] as const;
+export const PRESET_ORDER = ['web', 'meshopt', 'mobileAr', 'aggressive', 'lossless'] as const;
