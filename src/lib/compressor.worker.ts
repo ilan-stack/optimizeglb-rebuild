@@ -362,7 +362,8 @@ function buildWireGlb(
     .createMaterial('surface')
     .setBaseColorFactor([0.16, 0.17, 0.21, 1])
     .setMetallicFactor(0)
-    .setRoughnessFactor(1);
+    .setRoughnessFactor(1)
+    .setDoubleSided(true);
   const surfPrim = doc
     .createPrimitive()
     .setMode(4)
@@ -485,11 +486,14 @@ async function objToGlb(
     .setType('SCALAR')
     .setArray(verts.length / 3 > 65535 ? new Uint32Array(tris) : new Uint16Array(tris))
     .setBuffer(gltfBuffer);
+  // doubleSided: field-aligned remeshers emit patches with mixed winding;
+  // single-sided rendering turns those into black holes.
   const material = doc
     .createMaterial('retopo')
     .setBaseColorFactor([0.78, 0.8, 0.85, 1])
     .setMetallicFactor(0)
-    .setRoughnessFactor(0.85);
+    .setRoughnessFactor(0.85)
+    .setDoubleSided(true);
   const prim = doc
     .createPrimitive()
     .setMode(4)

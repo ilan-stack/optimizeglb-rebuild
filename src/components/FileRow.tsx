@@ -261,9 +261,9 @@ export function FileRow({
             )}
           </div>
           <div className="mt-1.5 text-[11px] text-[var(--color-muted)]">
-            AutoRemesher on the studio server. Geometry only — materials, UVs and
-            animations are not carried over. Best on single-body organic meshes; the
-            result lands in the queue as a new file.
+            Instant Meshes (field-aligned quads) on the studio server. Geometry only —
+            materials, UVs and animations are not carried over. The result lands in the
+            queue as a new file.
           </div>
         </div>
       )}
