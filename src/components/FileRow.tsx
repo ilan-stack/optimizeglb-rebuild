@@ -301,8 +301,9 @@ export function FileRow({
                 Quad remesh on the studio server, then a fresh UV atlas with the
                 original's appearance baked onto it
                 {normalMap ? ' plus a normal map that carries the lost surface detail' : ''}.
-                Uploads the whole model, so compress it first to keep the upload small.
-                Animations are not carried over.
+                Uploads the whole model, so compress it first to keep the upload
+                small. The baked result is compressed automatically with the active
+                preset. Animations are not carried over.
               </>
             ) : (
               <>

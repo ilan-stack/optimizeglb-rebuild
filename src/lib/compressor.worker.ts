@@ -52,32 +52,43 @@ const post = (msg: WorkerOut, transfer: Transferable[] = []) => {
   post({ id: 'boot', type: 'error', message: `worker bootstrap: ${e.message}` });
 });
 
-// Load Draco encoder + decoder from the gstatic CDN (browser-compatible builds).
-// Returns null and caller proceeds without Draco if loading fails.
-async function loadDracoModules(): Promise<{ encoder: unknown; decoder: unknown } | null> {
-  try {
-    const DRACO_BASE = 'https://www.gstatic.com/draco/versioned/decoders/1.5.7/';
-    // Fetch the glue scripts as text and eval them inside the worker.
-    const [encoderJs, decoderJs] = await Promise.all([
-      fetch(DRACO_BASE + 'draco_encoder.js').then((r) => r.text()),
-      fetch(DRACO_BASE + 'draco_decoder.js').then((r) => r.text()),
-    ]);
-    // The glue scripts attach createEncoderModule / createDecoderModule to globalThis.
-    // We isolate via Function() so they don't pollute the worker scope too aggressively.
-    new Function(encoderJs).call(self);
-    new Function(decoderJs).call(self);
-    const g = self as unknown as {
-      DracoEncoderModule?: (cfg?: object) => Promise<unknown>;
-      DracoDecoderModule?: (cfg?: object) => Promise<unknown>;
-    };
-    if (!g.DracoEncoderModule || !g.DracoDecoderModule) return null;
-    const encoder = await g.DracoEncoderModule({});
-    const decoder = await g.DracoDecoderModule({});
-    return { encoder, decoder };
-  } catch (err) {
-    console.warn('Draco load failed', err);
-    return null;
+// Draco's browser glue scripts. gstatic hosts only the decoder — its
+// draco_encoder.js 404s, which silently disabled Draco on every run — so both
+// come from the upstream repo, which ships matching browser builds.
+const DRACO_BASE = 'https://cdn.jsdelivr.net/gh/google/draco@1.5.7/javascript/';
+
+async function fetchScript(url: string): Promise<string> {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`${url} -> HTTP ${resp.status}`);
+  const text = await resp.text();
+  // A CDN miss usually answers with an HTML error page, which then blows up as
+  // "Unexpected token '<'" somewhere far from the cause. Catch it here instead.
+  if (/^\s*</.test(text)) throw new Error(`${url} returned a page, not a script`);
+  return text;
+}
+
+/** Loads the Draco encoder + decoder. Throws with a usable reason on failure. */
+async function loadDracoModules(): Promise<{ encoder: unknown; decoder: unknown }> {
+  const [encoderJs, decoderJs] = await Promise.all([
+    fetchScript(DRACO_BASE + 'draco_encoder.js'),
+    fetchScript(DRACO_BASE + 'draco_decoder.js'),
+  ]);
+  // Each glue script declares its factory with `var`, which stays local inside
+  // new Function(), and its UMD tail only exports under CommonJS/AMD. Neither
+  // applies in a module worker, so hand it out explicitly.
+  const g = self as unknown as {
+    DracoEncoderModule?: (cfg?: object) => Promise<unknown>;
+    DracoDecoderModule?: (cfg?: object) => Promise<unknown>;
+  };
+  new Function(`${encoderJs}\nself.DracoEncoderModule = DracoEncoderModule;`).call(self);
+  new Function(`${decoderJs}\nself.DracoDecoderModule = DracoDecoderModule;`).call(self);
+  if (!g.DracoEncoderModule || !g.DracoDecoderModule) {
+    throw new Error('Draco glue loaded but exposed no module factory');
   }
+  return {
+    encoder: await g.DracoEncoderModule({}),
+    decoder: await g.DracoDecoderModule({}),
+  };
 }
 
 async function recompressTexture(
@@ -236,11 +247,22 @@ function buildReport(doc: Document): ModelReport {
   };
 }
 
-/** IO with decoders registered; Draco loaded on demand from the CDN. */
+/**
+ * IO with decoders registered. Draco is loaded on demand; here it is only
+ * needed to *read* Draco-compressed input, so a CDN failure degrades to
+ * "cannot open this file" rather than failing the whole retopo path.
+ */
 async function buildIo(withDraco: boolean) {
   await MeshoptEncoder.ready;
   await MeshoptDecoder.ready;
-  const dracoMods = withDraco ? await loadDracoModules() : null;
+  let dracoMods: { encoder: unknown; decoder: unknown } | null = null;
+  if (withDraco) {
+    try {
+      dracoMods = await loadDracoModules();
+    } catch (err) {
+      console.warn('Draco unavailable for reading', err);
+    }
+  }
   const io = new WebIO()
     .registerExtensions(ALL_EXTENSIONS)
     .registerDependencies({
@@ -781,10 +803,22 @@ async function wireframeFromGlb(buffer: ArrayBuffer): Promise<ArrayBuffer> {
     await MeshoptEncoder.ready;
     await MeshoptDecoder.ready;
 
+    // Always attempt Draco: the decoder is needed to *read* a Draco-compressed
+    // input whatever the preset says. Only a preset that asked for Draco output
+    // treats a failure as fatal, and it must be fatal rather than a silent
+    // downgrade — a "Web" result with no geometry compression is not the file
+    // the user asked for.
     let dracoMods: { encoder: unknown; decoder: unknown } | null = null;
-    if (preset.draco) {
-      post({ id, type: 'progress', step: 'Loading Draco from CDN...' });
+    let dracoError: unknown = null;
+    post({ id, type: 'progress', step: 'Loading Draco...' });
+    try {
       dracoMods = await loadDracoModules();
+    } catch (err) {
+      dracoError = err;
+    }
+    if (preset.draco && !dracoMods) {
+      const why = dracoError instanceof Error ? dracoError.message : String(dracoError);
+      throw new Error(`Draco compression is unavailable: ${why}`);
     }
 
     const io = new WebIO()

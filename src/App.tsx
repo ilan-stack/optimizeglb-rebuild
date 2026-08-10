@@ -221,9 +221,12 @@ export default function App() {
         setRetopoState(id, {
           status: 'done',
           note: result.textured
-            ? `Done: ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) with baked ${opts.normalMap ? 'color + normal map' : 'color'}, ${size} in ${result.serverSeconds.toFixed(1)}s — added to queue`
+            ? `Done: ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) with baked ${opts.normalMap ? 'color + normal map' : 'color'}, ${size} in ${result.serverSeconds.toFixed(1)}s — compressing it now`
             : `Done: ${result.inputTriangles.toLocaleString()} tris → ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) in ${result.serverSeconds.toFixed(1)}s — added to queue`,
         });
+        // Baked textures come back as raw PNG, several MB of it. Nobody wants
+        // that as the deliverable, so finish the job with the active preset.
+        if (result.textured) runJob(queued.id, activeConfig);
       } catch (err) {
         setRetopoState(id, {
           status: 'error',
@@ -231,7 +234,7 @@ export default function App() {
         });
       }
     },
-    [jobs, queueBuffer, setRetopoState],
+    [jobs, queueBuffer, setRetopoState, runJob, activeConfig],
   );
 
   const handleCompressAll = useCallback(() => {
