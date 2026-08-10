@@ -27,6 +27,9 @@ function fmtBytes(n: number) {
 export function FileRow({
   job,
   presetLabel,
+  wires,
+  wiresBusy,
+  onWireframe,
   onDownload,
   onDownloadOriginal,
   onRemove,
@@ -35,6 +38,9 @@ export function FileRow({
 }: {
   job: FileJob;
   presetLabel: string;
+  wires: Record<string, string>;
+  wiresBusy: Record<string, boolean>;
+  onWireframe: (srcUrl: string) => void;
   onDownload: (job: FileJob) => void;
   onDownloadOriginal: (job: FileJob) => void;
   onRemove: (id: string) => void;
@@ -266,15 +272,32 @@ export function FileRow({
         <div className="border-t border-[var(--color-border)] p-4">
           {job.compressedUrl ? (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <ViewerCard label="Before" size={job.originalSize} src={job.originalUrl} />
+              <ViewerCard
+                label="Before"
+                size={job.originalSize}
+                src={job.originalUrl}
+                wireSrc={wires[job.originalUrl]}
+                wireBusy={!!wiresBusy[job.originalUrl]}
+                onRequestWire={() => onWireframe(job.originalUrl)}
+              />
               <ViewerCard
                 label="After"
                 size={job.compressedSize!}
                 src={job.compressedUrl}
+                wireSrc={wires[job.compressedUrl]}
+                wireBusy={!!wiresBusy[job.compressedUrl]}
+                onRequestWire={() => onWireframe(job.compressedUrl!)}
               />
             </div>
           ) : (
-            <ViewerCard label="Source" size={job.originalSize} src={job.originalUrl} />
+            <ViewerCard
+              label="Source"
+              size={job.originalSize}
+              src={job.originalUrl}
+              wireSrc={wires[job.originalUrl]}
+              wireBusy={!!wiresBusy[job.originalUrl]}
+              onRequestWire={() => onWireframe(job.originalUrl)}
+            />
           )}
           {job.report && <ReportTable report={job.report} />}
         </div>
@@ -389,23 +412,64 @@ function ViewerCard({
   label,
   size,
   src,
+  wireSrc,
+  wireBusy,
+  onRequestWire,
 }: {
   label: string;
   size: number;
   src: string;
+  wireSrc?: string;
+  wireBusy?: boolean;
+  onRequestWire?: () => void;
 }) {
+  const [showWire, setShowWire] = useState(false);
+  const active = showWire && !!wireSrc;
+
+  const toggleWire = () => {
+    const next = !showWire;
+    setShowWire(next);
+    if (next && !wireSrc) onRequestWire?.();
+  };
+
   return (
     <div className="overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-2)]">
       <div className="flex items-center justify-between border-b border-[var(--color-border)] px-3 py-2 text-xs">
-        <span className="font-medium text-[var(--color-fg)]">{label}</span>
-        <span className="text-[var(--color-muted)]">{fmtBytes(size)}</span>
+        <span className="font-medium text-[var(--color-fg)]">
+          {label}
+          {active && <span className="ml-2 text-[var(--color-accent-strong)]">wireframe</span>}
+        </span>
+        <span className="flex items-center gap-2">
+          <span className="text-[var(--color-muted)]">{fmtBytes(size)}</span>
+          {onRequestWire && (
+            <button
+              onClick={toggleWire}
+              title="Show mesh structure (wireframe)"
+              className={`rounded p-1 transition ${
+                active
+                  ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent-strong)]'
+                  : 'text-[var(--color-muted)] hover:bg-[var(--color-surface)] hover:text-[var(--color-fg)]'
+              }`}
+            >
+              {showWire && !wireSrc && wireBusy ? (
+                <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
+              ) : (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+              )}
+            </button>
+          )}
+        </span>
       </div>
       <div className="h-64 bg-[#0f1117]">
         <model-viewer
-          src={src}
+          key={active ? 'wire' : 'shaded'}
+          src={active ? wireSrc : src}
           camera-controls
           camera-orbit="45deg 70deg auto"
-          shadow-intensity="1"
+          shadow-intensity={active ? '0' : '1'}
           exposure="1"
           interaction-prompt="none"
           style={{ width: '100%', height: '100%', background: '#0f1117' }}

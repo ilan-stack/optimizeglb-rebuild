@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 import { WebIO, Document, type Texture } from '@gltf-transform/core';
-import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
+import { ALL_EXTENSIONS, KHRMaterialsUnlit } from '@gltf-transform/extensions';
 import {
   dedup,
   weld,
@@ -25,7 +25,8 @@ import type { ModelReport } from './modelReport';
 type WorkerIn =
   | { op?: 'compress'; id: string; buffer: ArrayBuffer; preset: PresetConfig }
   | { op: 'glbToObj'; id: string; buffer: ArrayBuffer }
-  | { op: 'objToGlb'; id: string; obj: string };
+  | { op: 'objToGlb'; id: string; obj: string; scale?: number }
+  | { op: 'wireframe'; id: string; buffer: ArrayBuffer };
 
 type WorkerOut =
   | { id: string; type: 'progress'; step: string }
@@ -37,8 +38,9 @@ type WorkerOut =
       compressedSize: number;
       report: { before: ModelReport; after: ModelReport };
     }
-  | { id: string; type: 'obj'; obj: string; triangles: number; vertices: number }
-  | { id: string; type: 'glb'; buffer: ArrayBuffer }
+  | { id: string; type: 'obj'; obj: string; triangles: number; vertices: number; scale: number }
+  | { id: string; type: 'glb'; buffer: ArrayBuffer; wireBuffer: ArrayBuffer }
+  | { id: string; type: 'wire'; buffer: ArrayBuffer }
   | { id: string; type: 'error'; message: string };
 
 const post = (msg: WorkerOut, transfer: Transferable[] = []) => {
@@ -262,11 +264,19 @@ function mulMat4Vec3(m: number[], v: [number, number, number]): [number, number,
   ];
 }
 
-/** Flatten every triangle primitive (world-space) into a single OBJ string. */
-async function glbToObj(buffer: ArrayBuffer): Promise<{ obj: string; triangles: number; vertices: number }> {
+/**
+ * Flatten every triangle primitive (world-space) into a single OBJ string.
+ * Coordinates are normalized so the longest bbox side is ~200 units:
+ * AutoRemesher's edge-length heuristics collapse on unit-box models
+ * (Hunyuan outputs are ~1x1x1). The caller divides by `scale` afterwards.
+ */
+async function glbToObj(
+  buffer: ArrayBuffer,
+): Promise<{ obj: string; triangles: number; vertices: number; scale: number }> {
   const { io } = await buildIo(true);
   const doc = await io.readBinary(new Uint8Array(buffer));
-  const lines: string[] = [];
+  const verts: number[] = [];
+  const faces: string[] = [];
   let vOffset = 0;
   let triangles = 0;
   for (const node of doc.getRoot().listNodes()) {
@@ -281,14 +291,14 @@ async function glbToObj(buffer: ArrayBuffer): Promise<{ obj: string; triangles: 
       const n = pos.getCount();
       for (let i = 0; i < n; i++) {
         const v = mulMat4Vec3(world, [pArr[i * 3], pArr[i * 3 + 1], pArr[i * 3 + 2]]);
-        lines.push(`v ${v[0]} ${v[1]} ${v[2]}`);
+        verts.push(v[0], v[1], v[2]);
       }
       const idx = prim.getIndices();
       const iArr: ArrayLike<number> = idx
         ? idx.getArray()!
         : Array.from({ length: n }, (_, i) => i);
       for (let i = 0; i + 2 < iArr.length; i += 3) {
-        lines.push(
+        faces.push(
           `f ${iArr[i] + 1 + vOffset} ${iArr[i + 1] + 1 + vOffset} ${iArr[i + 2] + 1 + vOffset}`,
         );
         triangles++;
@@ -297,18 +307,129 @@ async function glbToObj(buffer: ArrayBuffer): Promise<{ obj: string; triangles: 
     }
   }
   if (triangles === 0) throw new Error('No triangle geometry found in this GLB.');
-  return { obj: lines.join('\n') + '\n', triangles, vertices: vOffset };
+
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < verts.length; i += 3) {
+    for (let a = 0; a < 3; a++) {
+      lo[a] = Math.min(lo[a], verts[i + a]);
+      hi[a] = Math.max(hi[a], verts[i + a]);
+    }
+  }
+  const maxDim = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+  const scale = 200 / maxDim;
+
+  const lines: string[] = [];
+  for (let i = 0; i < verts.length; i += 3) {
+    lines.push(
+      `v ${(verts[i] * scale).toFixed(4)} ${(verts[i + 1] * scale).toFixed(4)} ${(verts[i + 2] * scale).toFixed(4)}`,
+    );
+  }
+  return { obj: lines.concat(faces).join('\n') + '\n', triangles, vertices: vOffset, scale };
 }
 
-/** Parse AutoRemesher's OBJ output (quads + tris) into a fresh one-mesh GLB. */
-async function objToGlb(objText: string): Promise<ArrayBuffer> {
+/**
+ * Build a "structure view" GLB: the surface in flat dark gray plus unlit
+ * light-blue edge lines (scaled 1.002 from the centroid so they sit above
+ * the surface instead of z-fighting with it).
+ */
+function buildWireGlb(
+  verts: Float32Array<ArrayBuffer>,
+  tris: Uint32Array<ArrayBuffer> | Uint16Array<ArrayBuffer>,
+  edges: number[],
+): Promise<Uint8Array> {
+  const doc = new Document();
+  const unlitExt = doc.createExtension(KHRMaterialsUnlit);
+  const buf = doc.createBuffer();
+
+  const cx = [0, 0, 0];
+  const n = verts.length / 3;
+  for (let i = 0; i < verts.length; i += 3) {
+    cx[0] += verts[i] / n;
+    cx[1] += verts[i + 1] / n;
+    cx[2] += verts[i + 2] / n;
+  }
+  const lineVerts = new Float32Array(verts.length);
+  for (let i = 0; i < verts.length; i += 3) {
+    lineVerts[i] = cx[0] + (verts[i] - cx[0]) * 1.002;
+    lineVerts[i + 1] = cx[1] + (verts[i + 1] - cx[1]) * 1.002;
+    lineVerts[i + 2] = cx[2] + (verts[i + 2] - cx[2]) * 1.002;
+  }
+
+  const pos = doc.createAccessor().setType('VEC3').setArray(verts).setBuffer(buf);
+  const idx = doc.createAccessor().setType('SCALAR').setArray(tris).setBuffer(buf);
+  const surfMat = doc
+    .createMaterial('surface')
+    .setBaseColorFactor([0.16, 0.17, 0.21, 1])
+    .setMetallicFactor(0)
+    .setRoughnessFactor(1);
+  const surfPrim = doc
+    .createPrimitive()
+    .setMode(4)
+    .setAttribute('POSITION', pos)
+    .setIndices(idx)
+    .setMaterial(surfMat);
+
+  const linePos = doc.createAccessor().setType('VEC3').setArray(lineVerts).setBuffer(buf);
+  const lineIdx = doc
+    .createAccessor()
+    .setType('SCALAR')
+    .setArray(n > 65535 ? new Uint32Array(edges) : new Uint16Array(edges))
+    .setBuffer(buf);
+  const lineMat = doc
+    .createMaterial('wire')
+    .setBaseColorFactor([0.49, 0.83, 0.99, 1]);
+  lineMat.setExtension('KHR_materials_unlit', unlitExt.createUnlit());
+  const linePrim = doc
+    .createPrimitive()
+    .setMode(1) // LINES
+    .setAttribute('POSITION', linePos)
+    .setIndices(lineIdx)
+    .setMaterial(lineMat);
+
+  const mesh = doc.createMesh('structure').addPrimitive(surfPrim).addPrimitive(linePrim);
+  doc.createScene().addChild(doc.createNode('structure').setMesh(mesh));
+  return new WebIO().registerExtensions(ALL_EXTENSIONS).writeBinary(doc);
+}
+
+/** Dedupe undirected edges from polygon (or triangle) index rings. */
+function collectEdges(polys: number[][]): number[] {
+  const seen = new Set<number>();
+  const edges: number[] = [];
+  for (const ring of polys) {
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % ring.length];
+      if (a === b) continue;
+      const key = a < b ? a * 4294967296 + b : b * 4294967296 + a;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push(a, b);
+    }
+  }
+  return edges;
+}
+
+/**
+ * Parse AutoRemesher's OBJ output (quads + tris) into a fresh one-mesh GLB.
+ * `scale` is the factor glbToObj applied — coordinates are divided back so
+ * the result matches the source model's real size. Also returns a structure
+ * GLB built from the ORIGINAL polygon rings, so quads render without the
+ * triangulation diagonals.
+ */
+async function objToGlb(
+  objText: string,
+  scale = 1,
+): Promise<{ model: ArrayBuffer; wire: ArrayBuffer }> {
   const verts: number[] = [];
   const tris: number[] = [];
+  const polys: number[][] = [];
+  const inv = 1 / (scale || 1);
   for (const rawLine of objText.split('\n')) {
     const line = rawLine.trim();
     if (line.startsWith('v ')) {
       const p = line.slice(2).trim().split(/\s+/).map(Number);
-      verts.push(p[0], p[1], p[2]);
+      verts.push(p[0] * inv, p[1] * inv, p[2] * inv);
     } else if (line.startsWith('f ')) {
       // OBJ is 1-based; entries may be v, v/vt, v//vn. Fan-triangulate.
       const ids = line
@@ -316,6 +437,7 @@ async function objToGlb(objText: string): Promise<ArrayBuffer> {
         .trim()
         .split(/\s+/)
         .map((tok) => parseInt(tok.split('/')[0], 10) - 1);
+      polys.push(ids);
       for (let i = 1; i + 1 < ids.length; i++) {
         tris.push(ids[0], ids[i], ids[i + 1]);
       }
@@ -382,7 +504,55 @@ async function objToGlb(objText: string): Promise<ArrayBuffer> {
   const out = await io.writeBinary(doc);
   const outBuf = new ArrayBuffer(out.byteLength);
   new Uint8Array(outBuf).set(out);
-  return outBuf;
+
+  const vertsF32 = new Float32Array(verts);
+  const trisArr = verts.length / 3 > 65535 ? new Uint32Array(tris) : new Uint16Array(tris);
+  const wire = await buildWireGlb(vertsF32, trisArr, collectEdges(polys));
+  const wireBuf = new ArrayBuffer(wire.byteLength);
+  new Uint8Array(wireBuf).set(wire);
+
+  return { model: outBuf, wire: wireBuf };
+}
+
+/** Structure view for an arbitrary GLB: triangle-edge wireframe. */
+async function wireframeFromGlb(buffer: ArrayBuffer): Promise<ArrayBuffer> {
+  const { io } = await buildIo(true);
+  const doc = await io.readBinary(new Uint8Array(buffer));
+  const verts: number[] = [];
+  const tris: number[] = [];
+  let vOffset = 0;
+  for (const node of doc.getRoot().listNodes()) {
+    const mesh = node.getMesh();
+    if (!mesh) continue;
+    const world = node.getWorldMatrix() as unknown as number[];
+    for (const prim of mesh.listPrimitives()) {
+      if (prim.getMode() !== 4) continue;
+      const pos = prim.getAttribute('POSITION');
+      if (!pos) continue;
+      const pArr = pos.getArray()!;
+      const n = pos.getCount();
+      for (let i = 0; i < n; i++) {
+        const v = mulMat4Vec3(world, [pArr[i * 3], pArr[i * 3 + 1], pArr[i * 3 + 2]]);
+        verts.push(v[0], v[1], v[2]);
+      }
+      const idx = prim.getIndices();
+      const iArr: ArrayLike<number> = idx
+        ? idx.getArray()!
+        : Array.from({ length: n }, (_, i) => i);
+      for (let i = 0; i + 2 < iArr.length; i += 3) {
+        tris.push(iArr[i] + vOffset, iArr[i + 1] + vOffset, iArr[i + 2] + vOffset);
+      }
+      vOffset += n;
+    }
+  }
+  if (tris.length === 0) throw new Error('No triangle geometry found in this GLB.');
+  const polys: number[][] = [];
+  for (let i = 0; i < tris.length; i += 3) polys.push([tris[i], tris[i + 1], tris[i + 2]]);
+  const trisArr = vOffset > 65535 ? new Uint32Array(tris) : new Uint16Array(tris);
+  const wire = await buildWireGlb(new Float32Array(verts), trisArr, collectEdges(polys));
+  const wireBuf = new ArrayBuffer(wire.byteLength);
+  new Uint8Array(wireBuf).set(wire);
+  return wireBuf;
 }
 
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
@@ -399,10 +569,20 @@ async function objToGlb(objText: string): Promise<ArrayBuffer> {
     return;
   }
   if (e.data.op === 'objToGlb') {
-    const { id, obj } = e.data;
+    const { id, obj, scale } = e.data;
     try {
-      const outBuf = await objToGlb(obj);
-      post({ id, type: 'glb', buffer: outBuf }, [outBuf]);
+      const { model, wire } = await objToGlb(obj, scale ?? 1);
+      post({ id, type: 'glb', buffer: model, wireBuffer: wire }, [model, wire]);
+    } catch (err) {
+      post({ id, type: 'error', message: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+  if (e.data.op === 'wireframe') {
+    const { id, buffer } = e.data;
+    try {
+      const wireBuf = await wireframeFromGlb(buffer);
+      post({ id, type: 'wire', buffer: wireBuf }, [wireBuf]);
     } catch (err) {
       post({ id, type: 'error', message: err instanceof Error ? err.message : String(err) });
     }

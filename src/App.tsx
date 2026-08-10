@@ -9,7 +9,7 @@ import { HistoryModal } from './components/HistoryModal';
 import { GeneratePanel } from './components/GeneratePanel';
 import { PRESETS, type PresetConfig } from './lib/presets';
 import { compressGlb } from './lib/compressorClient';
-import { retopoGlb } from './lib/retopoClient';
+import { retopoGlb, wireframeForGlb } from './lib/retopoClient';
 import { getToken } from './lib/tokenStore';
 import { addHistoryEntry } from './lib/history';
 
@@ -120,6 +120,30 @@ export default function App() {
       status: 'ready',
     };
     setJobs((prev) => [...prev, job]);
+    return { id, originalUrl };
+  }, []);
+
+  // Structure-view (wireframe) GLBs, keyed by the viewer src they belong to.
+  const [wires, setWires] = useState<Record<string, string>>({});
+  const [wiresBusy, setWiresBusy] = useState<Record<string, boolean>>({});
+  const wiresRef = useRef(wires);
+  wiresRef.current = wires;
+
+  const handleWireframe = useCallback(async (srcUrl: string) => {
+    if (wiresRef.current[srcUrl]) return;
+    setWiresBusy((prev) => ({ ...prev, [srcUrl]: true }));
+    try {
+      const buf = await (await fetch(srcUrl)).arrayBuffer();
+      const wireBuf = await wireframeForGlb(buf);
+      const wireUrl = URL.createObjectURL(
+        new Blob([wireBuf], { type: 'model/gltf-binary' }),
+      );
+      setWires((prev) => ({ ...prev, [srcUrl]: wireUrl }));
+    } catch (err) {
+      console.warn('wireframe generation failed', err);
+    } finally {
+      setWiresBusy((prev) => ({ ...prev, [srcUrl]: false }));
+    }
   }, []);
 
   const addFiles = useCallback(
@@ -170,7 +194,13 @@ export default function App() {
           setRetopoState(id, { status: 'running', note: s }),
         );
         const base = (namesRef.current[id] ?? 'model.glb').replace(/\.(glb|gltf)$/i, '');
-        queueBuffer(`${base}.retopo.glb`, result.buffer);
+        const queued = queueBuffer(`${base}.retopo.glb`, result.buffer);
+        // The retopo wire comes from the true quad rings — register it up front
+        // so the eye toggle shows quads, not triangulated diagonals.
+        const wireUrl = URL.createObjectURL(
+          new Blob([result.wireBuffer], { type: 'model/gltf-binary' }),
+        );
+        setWires((prev) => ({ ...prev, [queued.originalUrl]: wireUrl }));
         const faces = result.quads + result.nonQuads;
         setRetopoState(id, {
           status: 'done',
@@ -214,6 +244,16 @@ export default function App() {
       if (job) {
         URL.revokeObjectURL(job.originalUrl);
         if (job.compressedUrl) URL.revokeObjectURL(job.compressedUrl);
+        setWires((w) => {
+          const next = { ...w };
+          for (const src of [job.originalUrl, job.compressedUrl]) {
+            if (src && next[src]) {
+              URL.revokeObjectURL(next[src]);
+              delete next[src];
+            }
+          }
+          return next;
+        });
       }
       delete buffersRef.current[id];
       delete namesRef.current[id];
@@ -382,6 +422,9 @@ export default function App() {
                   key={j.id}
                   job={j}
                   presetLabel={presetLabel}
+                  wires={wires}
+                  wiresBusy={wiresBusy}
+                  onWireframe={handleWireframe}
                   onDownload={handleDownload}
                   onDownloadOriginal={handleDownloadOriginal}
                   onRemove={handleRemove}
