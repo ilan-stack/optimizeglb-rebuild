@@ -275,6 +275,31 @@ async function glbToObj(
 ): Promise<{ obj: string; triangles: number; vertices: number; scale: number }> {
   const { io } = await buildIo(true);
   const doc = await io.readBinary(new Uint8Array(buffer));
+
+  // Dense AI-generated meshes (300-600k tris) carry noisy micro-detail that
+  // fragments field-aligned remeshers exactly in the dense regions. A meshopt
+  // pre-simplify to ~45k evens the density and the remesh comes back whole,
+  // so it runs whenever the input is heavy.
+  let inputTriangles = 0;
+  for (const mesh of doc.getRoot().listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      if (prim.getMode() !== 4) continue;
+      const idx = prim.getIndices();
+      const pos = prim.getAttribute('POSITION');
+      inputTriangles += idx ? idx.getCount() / 3 : (pos?.getCount() ?? 0) / 3;
+    }
+  }
+  if (inputTriangles > 80_000) {
+    await doc.transform(
+      weld(),
+      simplify({
+        simplifier: MeshoptSimplifier,
+        ratio: 45_000 / inputTriangles,
+        error: 0.01,
+      }),
+    );
+  }
+
   const verts: number[] = [];
   const faces: string[] = [];
   let vOffset = 0;
@@ -325,7 +350,13 @@ async function glbToObj(
       `v ${(verts[i] * scale).toFixed(4)} ${(verts[i + 1] * scale).toFixed(4)} ${(verts[i + 2] * scale).toFixed(4)}`,
     );
   }
-  return { obj: lines.concat(faces).join('\n') + '\n', triangles, vertices: vOffset, scale };
+  // Report the pre-simplify count — that's the model the user sees.
+  return {
+    obj: lines.concat(faces).join('\n') + '\n',
+    triangles: Math.round(inputTriangles) || triangles,
+    vertices: vOffset,
+    scale,
+  };
 }
 
 /**
@@ -393,6 +424,118 @@ function buildWireGlb(
   return new WebIO().registerExtensions(ALL_EXTENSIONS).writeBinary(doc);
 }
 
+/**
+ * Clean a remesher's raw OBJ soup: weld duplicate vertices, drop degenerate
+ * and twin (opposite-winding duplicate) faces, then flood-fill a consistent
+ * winding and flip inverted components outward. Field-aligned remeshers
+ * (Instant Meshes) emit all of those, and smooth normals computed on the raw
+ * soup cancel out into shading garbage.
+ */
+function cleanRemeshedMesh(
+  verts: number[],
+  polys: number[][],
+): { verts: number[]; polys: number[][] } {
+  // 1. Weld by position (relative epsilon).
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < verts.length; i += 3) {
+    for (let a = 0; a < 3; a++) {
+      lo[a] = Math.min(lo[a], verts[i + a]);
+      hi[a] = Math.max(hi[a], verts[i + a]);
+    }
+  }
+  const maxDim = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+  const grid = 1e6 / maxDim;
+  const keyToId = new Map<string, number>();
+  const remap = new Int32Array(verts.length / 3);
+  const outVerts: number[] = [];
+  for (let i = 0; i < verts.length / 3; i++) {
+    const k = `${Math.round(verts[i * 3] * grid)},${Math.round(verts[i * 3 + 1] * grid)},${Math.round(verts[i * 3 + 2] * grid)}`;
+    let id = keyToId.get(k);
+    if (id === undefined) {
+      id = outVerts.length / 3;
+      keyToId.set(k, id);
+      outVerts.push(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]);
+    }
+    remap[i] = id;
+  }
+
+  // 2. Remap faces; drop consecutive repeats, degenerates, and twins.
+  const seenFace = new Set<string>();
+  const outPolys: number[][] = [];
+  for (const ring of polys) {
+    const ids: number[] = [];
+    for (const raw of ring) {
+      const id = remap[raw];
+      if (ids[ids.length - 1] !== id) ids.push(id);
+    }
+    while (ids.length > 1 && ids[0] === ids[ids.length - 1]) ids.pop();
+    const unique = [...new Set(ids)];
+    if (unique.length < 3 || unique.length !== ids.length) continue;
+    const canon = [...unique].sort((a, b) => a - b).join(',');
+    if (seenFace.has(canon)) continue; // twin / duplicate face
+    seenFace.add(canon);
+    outPolys.push(ids);
+  }
+
+  // 3. Consistent winding: BFS across shared edges; a neighbor is consistent
+  // when the shared edge is traversed in opposite directions.
+  const edgeKey = (a: number, b: number) => (a < b ? a * 4294967296 + b : b * 4294967296 + a);
+  const edgeFaces = new Map<number, number[]>();
+  outPolys.forEach((ring, fi) => {
+    for (let i = 0; i < ring.length; i++) {
+      const k = edgeKey(ring[i], ring[(i + 1) % ring.length]);
+      const list = edgeFaces.get(k);
+      if (list) list.push(fi);
+      else edgeFaces.set(k, [fi]);
+    }
+  });
+  const hasDirectedEdge = (ring: number[], a: number, b: number) => {
+    for (let i = 0; i < ring.length; i++) {
+      if (ring[i] === a && ring[(i + 1) % ring.length] === b) return true;
+    }
+    return false;
+  };
+  const visited = new Uint8Array(outPolys.length);
+  for (let seed = 0; seed < outPolys.length; seed++) {
+    if (visited[seed]) continue;
+    const component: number[] = [];
+    const queue = [seed];
+    visited[seed] = 1;
+    while (queue.length) {
+      const fi = queue.pop()!;
+      component.push(fi);
+      const ring = outPolys[fi];
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i];
+        const b = ring[(i + 1) % ring.length];
+        for (const nf of edgeFaces.get(edgeKey(a, b)) ?? []) {
+          if (nf === fi || visited[nf]) continue;
+          // consistent when the neighbor holds the edge b->a
+          if (!hasDirectedEdge(outPolys[nf], b, a)) outPolys[nf].reverse();
+          visited[nf] = 1;
+          queue.push(nf);
+        }
+      }
+    }
+    // 4. Flip whole component outward when its signed volume is negative.
+    let vol = 0;
+    for (const fi of component) {
+      const ring = outPolys[fi];
+      for (let i = 1; i + 1 < ring.length; i++) {
+        const [a, b, c] = [ring[0] * 3, ring[i] * 3, ring[i + 1] * 3];
+        vol +=
+          outVerts[a] * (outVerts[b + 1] * outVerts[c + 2] - outVerts[b + 2] * outVerts[c + 1]) -
+          outVerts[a + 1] * (outVerts[b] * outVerts[c + 2] - outVerts[b + 2] * outVerts[c]) +
+          outVerts[a + 2] * (outVerts[b] * outVerts[c + 1] - outVerts[b + 1] * outVerts[c]);
+      }
+    }
+    if (vol < 0) for (const fi of component) outPolys[fi].reverse();
+  }
+
+  return { verts: outVerts, polys: outPolys };
+}
+
 /** Dedupe undirected edges from polygon (or triangle) index rings. */
 function collectEdges(polys: number[][]): number[] {
   const seen = new Set<number>();
@@ -422,30 +565,38 @@ async function objToGlb(
   objText: string,
   scale = 1,
 ): Promise<{ model: ArrayBuffer; wire: ArrayBuffer }> {
-  const verts: number[] = [];
-  const tris: number[] = [];
-  const polys: number[][] = [];
+  const rawVerts: number[] = [];
+  const rawPolys: number[][] = [];
   const inv = 1 / (scale || 1);
   for (const rawLine of objText.split('\n')) {
     const line = rawLine.trim();
     if (line.startsWith('v ')) {
       const p = line.slice(2).trim().split(/\s+/).map(Number);
-      verts.push(p[0] * inv, p[1] * inv, p[2] * inv);
+      rawVerts.push(p[0] * inv, p[1] * inv, p[2] * inv);
     } else if (line.startsWith('f ')) {
-      // OBJ is 1-based; entries may be v, v/vt, v//vn. Fan-triangulate.
-      const ids = line
-        .slice(2)
-        .trim()
-        .split(/\s+/)
-        .map((tok) => parseInt(tok.split('/')[0], 10) - 1);
-      polys.push(ids);
-      for (let i = 1; i + 1 < ids.length; i++) {
-        tris.push(ids[0], ids[i], ids[i + 1]);
-      }
+      // OBJ is 1-based; entries may be v, v/vt, v//vn.
+      rawPolys.push(
+        line
+          .slice(2)
+          .trim()
+          .split(/\s+/)
+          .map((tok) => parseInt(tok.split('/')[0], 10) - 1),
+      );
     }
   }
-  if (verts.length === 0 || tris.length === 0) {
+  if (rawVerts.length === 0 || rawPolys.length === 0) {
     throw new Error('Remesh service returned an empty mesh.');
+  }
+
+  const { verts, polys } = cleanRemeshedMesh(rawVerts, rawPolys);
+  const tris: number[] = [];
+  for (const ids of polys) {
+    for (let i = 1; i + 1 < ids.length; i++) {
+      tris.push(ids[0], ids[i], ids[i + 1]);
+    }
+  }
+  if (tris.length === 0) {
+    throw new Error('Remesh result collapsed after cleanup.');
   }
 
   // Smooth vertex normals: accumulate face normals, then normalize.
