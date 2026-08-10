@@ -185,26 +185,44 @@ export default function App() {
   );
 
   const handleRetopo = useCallback(
-    async (id: string, targetQuads: number) => {
-      const buffer = buffersRef.current[id];
-      if (!buffer) return;
+    async (
+      id: string,
+      opts: { targetQuads: number; texture: boolean; textureSize: number; normalMap: boolean },
+    ) => {
+      const original = buffersRef.current[id];
+      if (!original) return;
       setRetopoState(id, { status: 'running', note: 'Starting...' });
       try {
-        const result = await retopoGlb(buffer, targetQuads, (s) =>
-          setRetopoState(id, { status: 'running', note: s }),
-        );
+        // Baking needs the textures, so the whole file goes up. Prefer an
+        // already-compressed result when there is one: same look, far less upload.
+        let source = original;
+        if (opts.texture) {
+          const job = jobs.find((j) => j.id === id);
+          if (job?.compressedUrl) {
+            source = await (await fetch(job.compressedUrl)).arrayBuffer();
+          }
+        }
+        const result = await retopoGlb(source, {
+          ...opts,
+          onStatus: (s) => setRetopoState(id, { status: 'running', note: s }),
+        });
         const base = (namesRef.current[id] ?? 'model.glb').replace(/\.(glb|gltf)$/i, '');
         const queued = queueBuffer(`${base}.retopo.glb`, result.buffer);
-        // The retopo wire comes from the true quad rings — register it up front
-        // so the eye toggle shows quads, not triangulated diagonals.
-        const wireUrl = URL.createObjectURL(
-          new Blob([result.wireBuffer], { type: 'model/gltf-binary' }),
-        );
-        setWires((prev) => ({ ...prev, [queued.originalUrl]: wireUrl }));
+        if (result.wireBuffer) {
+          // Geometry-only path: the wire comes from the true quad rings, so the
+          // eye toggle shows quads instead of triangulation diagonals.
+          const wireUrl = URL.createObjectURL(
+            new Blob([result.wireBuffer], { type: 'model/gltf-binary' }),
+          );
+          setWires((prev) => ({ ...prev, [queued.originalUrl]: wireUrl }));
+        }
         const faces = result.quads + result.nonQuads;
+        const size = `${(result.buffer.byteLength / 1024 / 1024).toFixed(2)} MB`;
         setRetopoState(id, {
           status: 'done',
-          note: `Done: ${result.inputTriangles.toLocaleString()} tris → ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) in ${result.serverSeconds.toFixed(1)}s — added to queue`,
+          note: result.textured
+            ? `Done: ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) with baked ${opts.normalMap ? 'color + normal map' : 'color'}, ${size} in ${result.serverSeconds.toFixed(1)}s — added to queue`
+            : `Done: ${result.inputTriangles.toLocaleString()} tris → ${faces.toLocaleString()} faces (${result.quads.toLocaleString()} quads) in ${result.serverSeconds.toFixed(1)}s — added to queue`,
         });
       } catch (err) {
         setRetopoState(id, {
@@ -213,7 +231,7 @@ export default function App() {
         });
       }
     },
-    [queueBuffer, setRetopoState],
+    [jobs, queueBuffer, setRetopoState],
   );
 
   const handleCompressAll = useCallback(() => {

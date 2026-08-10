@@ -7,13 +7,24 @@ const REMESH_ENDPOINT = 'https://ilans.tail83e37f.ts.net/remesh';
 
 export interface RetopoResult {
   buffer: ArrayBuffer;
-  /** Structure-view GLB: surface + true quad edges (no triangulation diagonals). */
-  wireBuffer: ArrayBuffer;
+  /** Structure-view GLB: surface + true quad edges. Absent for baked results,
+   *  which come back from the server already triangulated. */
+  wireBuffer?: ArrayBuffer;
   quads: number;
   nonQuads: number;
   vertices: number;
   serverSeconds: number;
   inputTriangles: number;
+  textured?: boolean;
+}
+
+export interface RetopoOptions {
+  targetQuads: number;
+  /** Bake the original's base color (and optionally a normal map) onto the result. */
+  texture?: boolean;
+  textureSize?: number;
+  normalMap?: boolean;
+  onStatus?: (s: string) => void;
 }
 
 type WorkerMsg =
@@ -55,6 +66,69 @@ async function gzipText(text: string): Promise<ArrayBuffer | null> {
   return await new Response(stream).arrayBuffer();
 }
 
+async function gzipBuffer(buf: ArrayBuffer): Promise<ArrayBuffer | null> {
+  if (typeof CompressionStream === 'undefined') return null;
+  const stream = new Blob([buf]).stream().pipeThrough(new CompressionStream('gzip'));
+  return await new Response(stream).arrayBuffer();
+}
+
+function fmtMB(bytes: number) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+async function serverError(resp: Response, fallback: string): Promise<string> {
+  try {
+    const json = (await resp.json()) as { error?: string };
+    if (json.error) return json.error;
+  } catch {
+    /* non-JSON error body */
+  }
+  return `${fallback} (${resp.status})`;
+}
+
+/**
+ * Textured retopo. The whole GLB goes to the studio server, which conditions
+ * the mesh, remeshes it to quads, unwraps a fresh UV atlas and bakes the
+ * original's appearance onto it — UVs cannot simply be copied across, since
+ * the new mesh knows nothing about the original's UV island boundaries.
+ */
+async function retopoBaked(
+  buffer: ArrayBuffer,
+  opts: RetopoOptions,
+): Promise<RetopoResult> {
+  const { onStatus } = opts;
+  onStatus?.('Preparing upload...');
+  const gz = await gzipBuffer(buffer);
+  const payload = gz ?? buffer;
+  onStatus?.(`Uploading ${fmtMB(payload.byteLength)} to the studio server...`);
+
+  const params = new URLSearchParams({
+    targetQuads: String(opts.targetQuads),
+    texSize: String(opts.textureSize ?? 2048),
+    normalMap: opts.normalMap === false ? '0' : '1',
+  });
+  if (gz) params.set('gz', '1');
+
+  const resp = await fetch(`${REMESH_ENDPOINT}/retopo-bake?${params}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: payload,
+  });
+  if (!resp.ok) throw new Error(await serverError(resp, 'Textured retopo failed'));
+
+  onStatus?.('Remeshing and baking...');
+  const out = await resp.arrayBuffer();
+  return {
+    buffer: out,
+    quads: Number(resp.headers.get('X-Quads') ?? 0),
+    nonQuads: Number(resp.headers.get('X-Non-Quads') ?? 0),
+    vertices: Number(resp.headers.get('X-Vertices') ?? 0),
+    serverSeconds: Number(resp.headers.get('X-Seconds') ?? 0),
+    inputTriangles: 0,
+    textured: true,
+  };
+}
+
 /** Triangle-edge structure view for any GLB (used by the eye toggle). */
 export async function wireframeForGlb(buffer: ArrayBuffer): Promise<ArrayBuffer> {
   const copy = buffer.slice(0);
@@ -75,9 +149,11 @@ export async function checkRetopoHealth(): Promise<boolean> {
 
 export async function retopoGlb(
   buffer: ArrayBuffer,
-  targetQuads: number,
-  onStatus?: (s: string) => void,
+  opts: RetopoOptions,
 ): Promise<RetopoResult> {
+  if (opts.texture) return retopoBaked(buffer, opts);
+
+  const { targetQuads, onStatus } = opts;
   onStatus?.('Extracting geometry...');
   const copy = buffer.slice(0);
   const objRes = await runWorkerOp({ op: 'glbToObj', id: 'toObj', buffer: copy }, 'obj', [copy]);
@@ -95,16 +171,7 @@ export async function retopoGlb(
       body: gz ?? objRes.obj,
     },
   );
-  if (!resp.ok) {
-    let message = `Remesh service error (${resp.status})`;
-    try {
-      const json = (await resp.json()) as { error?: string };
-      if (json.error) message = json.error;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new Error(message);
-  }
+  if (!resp.ok) throw new Error(await serverError(resp, 'Remesh service error'));
   const remeshedObj = await resp.text();
   const quads = Number(resp.headers.get('X-Quads') ?? 0);
   const nonQuads = Number(resp.headers.get('X-Non-Quads') ?? 0);

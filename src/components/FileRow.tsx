@@ -45,12 +45,15 @@ export function FileRow({
   onDownloadOriginal: (job: FileJob) => void;
   onRemove: (id: string) => void;
   onCompress: (id: string) => void;
-  onRetopo: (id: string, targetQuads: number) => void;
+  onRetopo: (id: string, opts: { targetQuads: number; texture: boolean; textureSize: number; normalMap: boolean }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
   const [retopoOpen, setRetopoOpen] = useState(false);
   const [targetQuads, setTargetQuads] = useState(5000);
+  const [texture, setTexture] = useState(true);
+  const [textureSize, setTextureSize] = useState(2048);
+  const [normalMap, setNormalMap] = useState(true);
   const [serverUp, setServerUp] = useState<boolean | null>(null);
 
   const toggleRetopo = () => {
@@ -234,12 +237,44 @@ export function FileRow({
                 className="w-24 rounded border border-[var(--color-border-strong)] bg-[var(--color-surface-2)] px-2 py-1"
               />
             </label>
+            <label className="flex items-center gap-1.5 text-[var(--color-fg)]">
+              <input
+                type="checkbox"
+                checked={texture}
+                onChange={(e) => setTexture(e.target.checked)}
+              />
+              Bake texture
+            </label>
+            {texture && (
+              <>
+                <label className="flex items-center gap-1.5 text-[var(--color-muted)]">
+                  Size
+                  <select
+                    value={textureSize}
+                    onChange={(e) => setTextureSize(Number(e.target.value))}
+                    className="rounded border border-[var(--color-border-strong)] bg-[var(--color-surface-2)] px-2 py-1"
+                  >
+                    <option value={1024}>1024</option>
+                    <option value={2048}>2048</option>
+                    <option value={4096}>4096</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-[var(--color-fg)]">
+                  <input
+                    type="checkbox"
+                    checked={normalMap}
+                    onChange={(e) => setNormalMap(e.target.checked)}
+                  />
+                  Normal map
+                </label>
+              </>
+            )}
             <button
-              onClick={() => onRetopo(job.id, targetQuads)}
+              onClick={() => onRetopo(job.id, { targetQuads, texture, textureSize, normalMap })}
               disabled={job.retopo?.status === 'running' || serverUp === false}
               className="rounded-md bg-[var(--color-accent)] px-3 py-1.5 font-medium text-white hover:bg-[var(--color-accent-strong)] disabled:opacity-50"
             >
-              {job.retopo?.status === 'running' ? 'Remeshing...' : 'Run retopo'}
+              {job.retopo?.status === 'running' ? 'Working...' : 'Run retopo'}
             </button>
             {job.retopo && (
               <span
@@ -261,9 +296,21 @@ export function FileRow({
             )}
           </div>
           <div className="mt-1.5 text-[11px] text-[var(--color-muted)]">
-            Instant Meshes (field-aligned quads) on the studio server. Geometry only —
-            materials, UVs and animations are not carried over. The result lands in the
-            queue as a new file.
+            {texture ? (
+              <>
+                Quad remesh on the studio server, then a fresh UV atlas with the
+                original's appearance baked onto it
+                {normalMap ? ' plus a normal map that carries the lost surface detail' : ''}.
+                Uploads the whole model, so compress it first to keep the upload small.
+                Animations are not carried over.
+              </>
+            ) : (
+              <>
+                Instant Meshes (field-aligned quads) on the studio server. Geometry only —
+                materials, UVs and animations are not carried over. The result lands in
+                the queue as a new file.
+              </>
+            )}
           </div>
         </div>
       )}
